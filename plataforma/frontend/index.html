@@ -437,6 +437,16 @@
           <thead><tr><th>Descripción</th><th>Acreedor</th><th>Saldo original</th><th>Cuotas pendientes</th><th>Saldo pendiente</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
+        <div class="carga-masiva" id="carga-masiva-creditos" data-modulo="creditos">
+          <h4>Carga masiva</h4>
+          <p class="hint">Solo para créditos con amortización francesa (cuota fija). El sistema calcula y guarda la tabla de cuotas automáticamente al cargar cada fila. Descarga la plantilla, reemplaza la fila de ejemplo con tus datos y vuelve a subir el mismo archivo.</p>
+          <a class="btn-export" href="/api/creditos/plantilla-carga" download>⬇ Descargar Plantilla</a>
+          <form class="form-carga-masiva">
+            <input type="file" accept=".xlsx" required>
+            <button type="submit">Cargar Excel</button>
+          </form>
+          <div class="reporte-carga"></div>
+        </div>
 
         <div class="panel" id="panel-cuotas-credito" style="display:none;">
           <h4 id="cuotas-credito-titulo">Cuotas del crédito</h4>

@@ -2883,6 +2883,192 @@ def listar_cuotas_credito(id_credito):
     return jsonify(rows)
 
 
+_COLUMNAS_PLANTILLA_CREDITOS = [
+    ("Descripción", "descripcion", None),
+    ("Acreedor", "acreedor", None),
+    ("Monto Original", "monto_original", excel_export.FORMATO_MONEDA),
+    ("Saldo Insoluto Inicial", "saldo_insoluto_inicial", excel_export.FORMATO_MONEDA),
+    ("Tasa Interés Mensual", "tasa_interes_mensual", "0.000000"),
+    ("Plazo Cuotas", "plazo_cuotas", "#,##0"),
+    ("Fecha Primera Cuota", "fecha_primera_cuota", None),
+    ("Código Cuenta Gasto Financiero", "codigo_cuenta_gasto_financiero", None),
+    ("Código Cuenta Pasivo", "codigo_cuenta_pasivo", None),
+    ("Centro de Costo", "centro_costo", None),
+]
+_EJEMPLO_CREDITOS = {
+    "descripcion": "BORRAR ESTA FILA - EJEMPLO",
+    "acreedor": "(debe existir en Terceros)",
+    "monto_original": 10000000,
+    "saldo_insoluto_inicial": 10000000,
+    "tasa_interes_mensual": 0.012,
+    "plazo_cuotas": 24,
+    "fecha_primera_cuota": "2027-02-01",
+    "codigo_cuenta_gasto_financiero": "(código del Plan de Cuentas, ej: 6.5.01.001)",
+    "codigo_cuenta_pasivo": "(código del Plan de Cuentas, ej: 2.1.03.001)",
+    "centro_costo": "(opcional)",
+}
+_INSTRUCTIVO_CREDITOS = {
+    "titulo": "Instructivo de carga masiva — Créditos y Préstamos",
+    "secciones": [
+        ("Antes de empezar", [
+            "Esta plantilla carga SOLO créditos con amortización francesa (cuota fija, interés "
+            "decreciente) — el caso de prácticamente todo crédito bancario o leasing. El sistema "
+            "calcula y guarda automáticamente la tabla completa de cuotas; tú no la cargas.",
+            "Si tienes un crédito con tabla de cuotas irregular/manual (no sigue una fórmula "
+            "estándar), NO lo cargues aquí: créalo uno por uno en la pantalla 'Compromisos y "
+            "Créditos', eligiendo tipo de amortización 'Manual'.",
+            "La carga es TODO O NADA: si una sola fila tiene un error, no se carga ningún "
+            "crédito del archivo.",
+            "Borra la fila de ejemplo antes de cargar.",
+        ]),
+        ("Requisitos por columna", [
+            "Descripción: obligatoria (texto libre).",
+            "Acreedor: obligatorio. Debe coincidir EXACTAMENTE con la Razón Social de un "
+            "tercero ya cargado (el banco o entidad que otorgó el crédito).",
+            "Monto Original: obligatorio, mayor a cero — el monto original del crédito.",
+            "Saldo Insoluto Inicial: obligatorio. Si el crédito es nuevo, igual al Monto "
+            "Original; si vienes migrando un crédito que ya se estaba pagando, el saldo que "
+            "queda por pagar a la fecha de corte.",
+            "Tasa Interés Mensual: obligatoria, como decimal (ej: 0.012 = 1,2% mensual, NO 1.2).",
+            "Plazo Cuotas: obligatorio, número de cuotas restantes a generar.",
+            "Fecha Primera Cuota: obligatoria, formato AAAA-MM-DD — la fecha de vencimiento de "
+            "la primera cuota a generar (si migras un crédito en curso, la próxima cuota "
+            "pendiente, no la primera histórica).",
+            "Código Cuenta Gasto Financiero: obligatorio. Debe ser un código de cuenta "
+            "imputable ya existente en el Plan de Cuentas (el gasto por interés de este crédito).",
+            "Código Cuenta Pasivo: obligatorio. Debe ser un código de cuenta imputable ya "
+            "existente en el Plan de Cuentas (el pasivo/deuda de este crédito).",
+            "Centro de Costo: opcional. Si se informa, debe coincidir con uno ya cargado.",
+        ]),
+    ],
+}
+
+
+@app.route("/api/creditos/plantilla-carga", methods=["GET"])
+def plantilla_creditos():
+    contenido = carga_masiva.generar_plantilla(
+        "Créditos", _COLUMNAS_PLANTILLA_CREDITOS, _EJEMPLO_CREDITOS, _INSTRUCTIVO_CREDITOS
+    )
+    return send_file(
+        contenido, as_attachment=True,
+        download_name="plantilla_creditos.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def _fila_a_datos_credito(valores):
+    return {
+        "descripcion": carga_masiva.valor_texto(valores, "Descripción"),
+        "acreedor": carga_masiva.valor_texto(valores, "Acreedor"),
+        "monto_original": carga_masiva.valor_numero(valores, "Monto Original"),
+        "saldo_insoluto_inicial": carga_masiva.valor_numero(valores, "Saldo Insoluto Inicial"),
+        "tasa_interes_mensual": carga_masiva.valor_numero(valores, "Tasa Interés Mensual"),
+        "plazo_cuotas": carga_masiva.valor_numero(valores, "Plazo Cuotas"),
+        "fecha_primera_cuota": carga_masiva.valor_texto(valores, "Fecha Primera Cuota"),
+        "codigo_cuenta_gasto_financiero": carga_masiva.valor_texto(valores, "Código Cuenta Gasto Financiero"),
+        "codigo_cuenta_pasivo": carga_masiva.valor_texto(valores, "Código Cuenta Pasivo"),
+        "centro_costo": carga_masiva.valor_texto(valores, "Centro de Costo"),
+    }
+
+
+def _validar_fila_credito(conn, datos, vistos):
+    if datos["monto_original"] is None or datos["monto_original"] <= 0:
+        return "Monto Original debe ser un número mayor a cero"
+    if datos["saldo_insoluto_inicial"] is None or datos["saldo_insoluto_inicial"] <= 0:
+        return "Saldo Insoluto Inicial debe ser un número mayor a cero"
+    if datos["tasa_interes_mensual"] is None or datos["tasa_interes_mensual"] < 0:
+        return "Tasa Interés Mensual debe ser un número mayor o igual a cero"
+    if not datos["plazo_cuotas"] or int(datos["plazo_cuotas"]) <= 0:
+        return "Plazo Cuotas debe ser un número entero mayor a cero"
+    try:
+        date.fromisoformat(str(datos["fecha_primera_cuota"])[:10])
+    except ValueError:
+        return f"Fecha Primera Cuota '{datos['fecha_primera_cuota']}' no es una fecha válida (formato AAAA-MM-DD)"
+
+    tercero = db.fetch_one_dict(conn, "SELECT id_tercero FROM tbl_terceros WHERE razon_social = ?", (datos["acreedor"],))
+    if not tercero:
+        return f"Acreedor '{datos['acreedor']}' no está registrado en Terceros"
+    datos["_id_tercero"] = tercero["id_tercero"]
+
+    cuenta_gf = db.fetch_one_dict(
+        conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+        (datos["codigo_cuenta_gasto_financiero"],),
+    )
+    if not cuenta_gf:
+        return f"La cuenta de Gasto Financiero '{datos['codigo_cuenta_gasto_financiero']}' no existe o no es imputable"
+    datos["_id_cuenta_gasto_financiero"] = cuenta_gf["id_cuenta"]
+
+    cuenta_pasivo = db.fetch_one_dict(
+        conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+        (datos["codigo_cuenta_pasivo"],),
+    )
+    if not cuenta_pasivo:
+        return f"La cuenta de Pasivo '{datos['codigo_cuenta_pasivo']}' no existe o no es imputable"
+    datos["_id_cuenta_pasivo"] = cuenta_pasivo["id_cuenta"]
+
+    datos["_id_centro_costo"] = None
+    if datos.get("centro_costo"):
+        cc = db.fetch_one_dict(conn, "SELECT id_centro_costo FROM tbl_centros_costo WHERE nombre_cc = ?", (datos["centro_costo"],))
+        if not cc:
+            return f"Centro de Costo '{datos['centro_costo']}' no existe"
+        datos["_id_centro_costo"] = cc["id_centro_costo"]
+    return None
+
+
+@app.route("/api/creditos/carga-masiva", methods=["POST"])
+def carga_masiva_creditos():
+    err = _requiere_mssql()
+    if err:
+        return err
+    archivo = request.files.get("archivo")
+    if not archivo:
+        return error("Debes adjuntar un archivo .xlsx")
+
+    def registrar_fn(conn, datos):
+        cur = conn.execute(
+            """INSERT INTO tbl_creditos_prestamos
+               (descripcion, id_tercero, monto_original, saldo_insoluto_inicial, tasa_interes_mensual,
+                plazo_cuotas, fecha_primera_cuota, tipo_amortizacion, id_cuenta_gasto_financiero,
+                id_cuenta_pasivo, id_centro_costo)
+               OUTPUT INSERTED.id_credito
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'FRANCES', ?, ?, ?)""",
+            (
+                datos["descripcion"], datos["_id_tercero"], float(datos["monto_original"]),
+                float(datos["saldo_insoluto_inicial"]), float(datos["tasa_interes_mensual"]),
+                int(datos["plazo_cuotas"]), datos["fecha_primera_cuota"],
+                datos["_id_cuenta_gasto_financiero"], datos["_id_cuenta_pasivo"], datos["_id_centro_costo"],
+            ),
+        )
+        id_credito = cur.fetchone()[0]
+        fecha_primera = date.fromisoformat(str(datos["fecha_primera_cuota"])[:10])
+        cuotas = _calcular_cuotas_frances(
+            float(datos["saldo_insoluto_inicial"]), float(datos["tasa_interes_mensual"]),
+            int(datos["plazo_cuotas"]), fecha_primera,
+        )
+        for cuota in cuotas:
+            conn.execute(
+                """INSERT INTO tbl_credito_cuotas
+                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, saldo_despues)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    id_credito, cuota["numero_cuota"], cuota["fecha_vencimiento"],
+                    float(cuota["monto_capital"]), float(cuota["monto_interes"]), float(cuota["saldo_despues"]),
+                ),
+            )
+
+    conn = db.get_conn()
+    try:
+        reporte = carga_masiva.procesar_carga(
+            archivo, _COLUMNAS_PLANTILLA_CREDITOS,
+            ["descripcion", "acreedor", "monto_original", "saldo_insoluto_inicial", "tasa_interes_mensual",
+             "plazo_cuotas", "fecha_primera_cuota", "codigo_cuenta_gasto_financiero", "codigo_cuenta_pasivo"],
+            _fila_a_datos_credito, registrar_fn, conn, validar_fn=_validar_fila_credito,
+        )
+    finally:
+        conn.close()
+    return jsonify(reporte)
+
+
 # --- Flujo de Caja Proyectado -- cascada por cuenta contable --------------
 # Rediseño 2026-11-25 a pedido del usuario: no quiere filas=fechas, quiere
 # una cascada tipo Estado de Resultados (Ingresos -> Costos -> Gastos ->

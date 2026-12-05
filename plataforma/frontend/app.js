@@ -1813,6 +1813,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initCargaMasiva("compras", loadCompras);
   initCargaMasiva("caja", loadCaja);
   initCargaMasiva("compromisos-recurrentes", loadCompromisos);
+  initCargaMasiva("creditos", loadCreditos);
   initCierreHonorarios();
 
   // Carga inicial (vista por defecto: dashboard)
