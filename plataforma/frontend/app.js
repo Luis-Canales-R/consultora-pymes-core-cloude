@@ -783,8 +783,19 @@ async function loadCompromisosYCreditos() {
   // Ítem/Servicio y Centro de Costo aparecían vacíos si el usuario entraba
   // directo a esta pantalla sin pasar antes por Ventas/Compras/Caja.
   await refreshAllSelects();
-  loadCompromisos();
-  loadCreditos();
+  // await + try/catch explícitos: sin esto, un error del backend al listar
+  // (ej. una consulta SQL rota) se perdía en silencio -- la tabla quedaba
+  // vacía y el usuario no veía ningún mensaje de error.
+  try {
+    await loadCompromisos();
+  } catch (err) {
+    showMsg("msg-compromiso", `No se pudo cargar Compromisos: ${err.message}`, false);
+  }
+  try {
+    await loadCreditos();
+  } catch (err) {
+    showMsg("msg-credito", `No se pudo cargar Créditos: ${err.message}`, false);
+  }
 }
 
 async function loadCompromisos() {
@@ -1040,10 +1051,10 @@ function initCompromisosYCreditos() {
     }
     try {
       await apiPost("/creditos", payload);
-      showMsg("msg-credito", "Crédito guardado.");
       e.target.reset();
       document.getElementById("panel-preview-amortizacion").style.display = "none";
-      loadCreditos();
+      await loadCreditos();
+      showMsg("msg-credito", "Crédito guardado.");
     } catch (err) {
       showMsg("msg-credito", err.message, false);
     }

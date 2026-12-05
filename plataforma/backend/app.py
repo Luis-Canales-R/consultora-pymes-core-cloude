@@ -2777,6 +2777,7 @@ def listar_creditos():
                   cr.id_cuenta_seguro, cr.id_cuenta_comision, cr.id_centro_costo, cr.activo,
                   ISNULL(p.pendientes, 0) AS cuotas_pendientes, ISNULL(p.saldo_pendiente_total, 0) AS saldo_pendiente_total
            FROM tbl_creditos_prestamos cr
+           LEFT JOIN tbl_terceros t ON t.id_tercero = cr.id_tercero
            LEFT JOIN (
                SELECT id_credito, COUNT(*) AS pendientes, SUM(saldo_pendiente) AS saldo_pendiente_total
                FROM vw_credito_cuotas_pendientes
