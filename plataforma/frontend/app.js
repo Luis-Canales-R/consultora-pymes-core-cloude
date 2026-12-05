@@ -835,6 +835,8 @@ function construirFilaAmortizacion(cuota, editable) {
       <td><input type="date" class="cuota-fecha" value="${cuota.fecha_vencimiento}"></td>
       <td><input type="number" step="0.01" class="cuota-capital" value="${fmtMontoInput(cuota.monto_capital)}"></td>
       <td><input type="number" step="0.01" class="cuota-interes" value="${fmtMontoInput(cuota.monto_interes)}"></td>
+      <td><input type="number" step="0.01" class="cuota-seguro" value="${fmtMontoInput(cuota.monto_seguro)}"></td>
+      <td><input type="number" step="0.01" class="cuota-comision" value="${fmtMontoInput(cuota.monto_comision)}"></td>
       <td>—</td>
       <td><input type="number" step="0.01" class="cuota-saldo" value="${fmtMontoInput(cuota.saldo_despues)}"></td>
     </tr>`;
@@ -844,7 +846,9 @@ function construirFilaAmortizacion(cuota, editable) {
     <td>${fmtFecha(cuota.fecha_vencimiento)}</td>
     <td>${fmtMoney(cuota.monto_capital)}</td>
     <td>${fmtMoney(cuota.monto_interes)}</td>
-    <td>${fmtMoney(Number(cuota.monto_capital) + Number(cuota.monto_interes))}</td>
+    <td>${fmtMoney(cuota.monto_seguro || 0)}</td>
+    <td>${fmtMoney(cuota.monto_comision || 0)}</td>
+    <td>${fmtMoney(Number(cuota.monto_capital) + Number(cuota.monto_interes) + Number(cuota.monto_seguro || 0) + Number(cuota.monto_comision || 0))}</td>
     <td>${fmtMoney(cuota.saldo_despues)}</td>
   </tr>`;
 }
@@ -864,6 +868,8 @@ async function abrirPanelCuotasCredito(idCredito, descripcion) {
       <td>${fmtFecha(cu.fecha_vencimiento)}</td>
       <td>${fmtMoney(cu.monto_capital)}</td>
       <td>${fmtMoney(cu.monto_interes)}</td>
+      <td>${fmtMoney(cu.monto_seguro || 0)}</td>
+      <td>${fmtMoney(cu.monto_comision || 0)}</td>
       <td>${fmtMoney(cu.monto_cuota)}</td>
       <td>${fmtMoney(cu.monto_aplicado)}</td>
       <td>${fmtMoney(cu.saldo_pendiente)}</td>
@@ -972,6 +978,8 @@ function initCompromisosYCreditos() {
           tasa_interes_mensual: Number(fd.get("tasa_interes_mensual")),
           plazo_cuotas: plazo,
           fecha_primera_cuota: fd.get("fecha_primera_cuota"),
+          tasa_seguro_mensual: Number(fd.get("tasa_seguro_mensual") || 0),
+          monto_comision_fija: Number(fd.get("monto_comision_fija") || 0),
         });
         tbody.innerHTML = resp.cuotas.map((c) => construirFilaAmortizacion(c, false)).join("");
       } catch (err) {
@@ -983,7 +991,7 @@ function initCompromisosYCreditos() {
       for (let n = 1; n <= plazo; n++) {
         filas.push(
           construirFilaAmortizacion(
-            { numero_cuota: n, fecha_vencimiento: fecha.toISOString().slice(0, 10), monto_capital: 0, monto_interes: 0, saldo_despues: 0 },
+            { numero_cuota: n, fecha_vencimiento: fecha.toISOString().slice(0, 10), monto_capital: 0, monto_interes: 0, monto_seguro: 0, monto_comision: 0, saldo_despues: 0 },
             true
           )
         );
@@ -1009,6 +1017,10 @@ function initCompromisosYCreditos() {
       tipo_amortizacion: tipo,
       id_cuenta_gasto_financiero: Number(fd.get("id_cuenta_gasto_financiero")),
       id_cuenta_pasivo: Number(fd.get("id_cuenta_pasivo")),
+      tasa_seguro_mensual: Number(fd.get("tasa_seguro_mensual") || 0),
+      id_cuenta_seguro: fd.get("id_cuenta_seguro") || null,
+      monto_comision_fija: Number(fd.get("monto_comision_fija") || 0),
+      id_cuenta_comision: fd.get("id_cuenta_comision") || null,
       id_centro_costo: fd.get("id_centro_costo") || null,
     };
     if (tipo === "MANUAL") {
@@ -1021,6 +1033,8 @@ function initCompromisosYCreditos() {
         fecha_vencimiento: tr.querySelector(".cuota-fecha").value,
         monto_capital: Number(tr.querySelector(".cuota-capital").value),
         monto_interes: Number(tr.querySelector(".cuota-interes").value),
+        monto_seguro: Number(tr.querySelector(".cuota-seguro").value || 0),
+        monto_comision: Number(tr.querySelector(".cuota-comision").value || 0),
         saldo_despues: Number(tr.querySelector(".cuota-saldo").value),
       }));
     }

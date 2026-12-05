@@ -2724,10 +2724,20 @@ def generar_compromisos_recurrentes():
 # con el mismo motor de aplicación de pagos de la Fase A (tipo_documento =
 # 'CUOTA_CREDITO').
 
-def _calcular_cuotas_frances(monto, tasa_mensual, plazo, fecha_primera_cuota):
+def _calcular_cuotas_frances(monto, tasa_mensual, plazo, fecha_primera_cuota,
+                              tasa_seguro_mensual=0, monto_comision_fija=0):
     """Sistema francés: cuota fija, interés decreciente sobre saldo
     insoluto. Devuelve una lista de dicts (numero_cuota, fecha_vencimiento,
-    monto_capital, monto_interes, saldo_despues)."""
+    monto_capital, monto_interes, monto_seguro, monto_comision, saldo_despues).
+
+    Fase B2 (2026-12-05): tasa_seguro_mensual y monto_comision_fija son
+    opcionales (default 0). El seguro de desgravamen se calcula con la MISMA
+    mecánica que el interés -- % mensual sobre el saldo insoluto ANTES de
+    amortizar esa cuota -- porque así lo cobran los bancos (baja con el
+    tiempo). La comisión de administración es un monto fijo que se repite
+    igual en cada cuota. Ninguno de los dos afecta el cálculo de la cuota
+    fija de capital+interés (son cargos adicionales, no parte de la
+    anualidad)."""
     if tasa_mensual == 0:
         cuota_fija = round(monto / plazo, 2)
     else:
@@ -2738,11 +2748,14 @@ def _calcular_cuotas_frances(monto, tasa_mensual, plazo, fecha_primera_cuota):
     fecha = fecha_primera_cuota
     for n in range(1, plazo + 1):
         interes = round(saldo * tasa_mensual, 2)
+        seguro = round(saldo * tasa_seguro_mensual, 2)
+        comision = round(monto_comision_fija, 2)
         capital = cuota_fija - interes if n < plazo else saldo  # última cuota ajusta redondeos
         saldo = round(saldo - capital, 2)
         cuotas.append({
             "numero_cuota": n, "fecha_vencimiento": fecha.isoformat(),
             "monto_capital": round(capital, 2), "monto_interes": round(interes, 2),
+            "monto_seguro": seguro, "monto_comision": comision,
             "saldo_despues": saldo,
         })
         fecha = _sumar_meses(fecha, 1)
@@ -2760,7 +2773,8 @@ def listar_creditos():
         """SELECT cr.id_credito, cr.descripcion, cr.id_tercero, t.razon_social AS tercero,
                   cr.monto_original, cr.saldo_insoluto_inicial, cr.tasa_interes_mensual, cr.plazo_cuotas,
                   cr.fecha_primera_cuota, cr.tipo_amortizacion, cr.id_cuenta_gasto_financiero,
-                  cr.id_cuenta_pasivo, cr.id_centro_costo, cr.activo,
+                  cr.id_cuenta_pasivo, cr.tasa_seguro_mensual, cr.monto_comision_fija,
+                  cr.id_cuenta_seguro, cr.id_cuenta_comision, cr.id_centro_costo, cr.activo,
                   ISNULL(p.pendientes, 0) AS cuotas_pendientes, ISNULL(p.saldo_pendiente_total, 0) AS saldo_pendiente_total
            FROM tbl_creditos_prestamos cr
            LEFT JOIN (
@@ -2795,6 +2809,12 @@ def crear_credito():
         return error("tipo_amortizacion debe ser 'FRANCES' o 'MANUAL'.")
     if payload["tipo_amortizacion"] == "MANUAL" and not payload.get("cuotas"):
         return error("Falta 'cuotas' (lista) para tipo_amortizacion MANUAL.")
+    tasa_seguro_mensual = float(payload.get("tasa_seguro_mensual") or 0)
+    monto_comision_fija = float(payload.get("monto_comision_fija") or 0)
+    if tasa_seguro_mensual > 0 and not payload.get("id_cuenta_seguro"):
+        return error("Informaste una tasa de seguro > 0: falta la cuenta de Gasto para el Seguro.")
+    if monto_comision_fija > 0 and not payload.get("id_cuenta_comision"):
+        return error("Informaste una comisión fija > 0: falta la cuenta de Gasto para la Comisión.")
 
     conn = db.get_conn()
     try:
@@ -2802,14 +2822,17 @@ def crear_credito():
             """INSERT INTO tbl_creditos_prestamos
                (descripcion, id_tercero, monto_original, saldo_insoluto_inicial, tasa_interes_mensual,
                 plazo_cuotas, fecha_primera_cuota, tipo_amortizacion, id_cuenta_gasto_financiero,
-                id_cuenta_pasivo, id_centro_costo)
+                id_cuenta_pasivo, tasa_seguro_mensual, monto_comision_fija, id_cuenta_seguro,
+                id_cuenta_comision, id_centro_costo)
                OUTPUT INSERTED.id_credito
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 payload["descripcion"], payload["id_tercero"], float(payload["monto_original"]),
                 float(payload["saldo_insoluto_inicial"]), float(payload["tasa_interes_mensual"]),
                 int(payload["plazo_cuotas"]), payload["fecha_primera_cuota"], payload["tipo_amortizacion"],
-                payload["id_cuenta_gasto_financiero"], payload["id_cuenta_pasivo"], payload.get("id_centro_costo"),
+                payload["id_cuenta_gasto_financiero"], payload["id_cuenta_pasivo"],
+                tasa_seguro_mensual, monto_comision_fija, payload.get("id_cuenta_seguro"),
+                payload.get("id_cuenta_comision"), payload.get("id_centro_costo"),
             ),
         )
         id_credito = cur.fetchone()[0]
@@ -2819,6 +2842,7 @@ def crear_credito():
             cuotas = _calcular_cuotas_frances(
                 float(payload["saldo_insoluto_inicial"]), float(payload["tasa_interes_mensual"]),
                 int(payload["plazo_cuotas"]), fecha_primera,
+                tasa_seguro_mensual, monto_comision_fija,
             )
         else:
             cuotas = payload["cuotas"]
@@ -2826,11 +2850,14 @@ def crear_credito():
         for cuota in cuotas:
             conn.execute(
                 """INSERT INTO tbl_credito_cuotas
-                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, saldo_despues)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes,
+                    monto_seguro, monto_comision, saldo_despues)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     id_credito, cuota["numero_cuota"], cuota["fecha_vencimiento"],
-                    float(cuota["monto_capital"]), float(cuota["monto_interes"]), float(cuota["saldo_despues"]),
+                    float(cuota["monto_capital"]), float(cuota["monto_interes"]),
+                    float(cuota.get("monto_seguro") or 0), float(cuota.get("monto_comision") or 0),
+                    float(cuota["saldo_despues"]),
                 ),
             )
         conn.commit()
@@ -2858,6 +2885,7 @@ def simular_amortizacion():
         cuotas = _calcular_cuotas_frances(
             float(payload["monto_original"]), float(payload["tasa_interes_mensual"]),
             int(payload["plazo_cuotas"]), fecha_primera,
+            float(payload.get("tasa_seguro_mensual") or 0), float(payload.get("monto_comision_fija") or 0),
         )
     except Exception as exc:
         return error(f"No se pudo simular la amortización: {exc}")
@@ -2872,7 +2900,8 @@ def listar_cuotas_credito(id_credito):
     conn = db.get_conn()
     rows = db.fetch_dicts(
         conn,
-        """SELECT id_cuota, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, monto_cuota,
+        """SELECT id_cuota, numero_cuota, fecha_vencimiento, monto_capital, monto_interes,
+                  monto_seguro, monto_comision, monto_cuota,
                   monto_aplicado, saldo_pendiente, estado_pago
            FROM vw_credito_cuotas_pendientes
            WHERE id_credito = ?
@@ -2893,6 +2922,10 @@ _COLUMNAS_PLANTILLA_CREDITOS = [
     ("Fecha Primera Cuota", "fecha_primera_cuota", None),
     ("Código Cuenta Gasto Financiero", "codigo_cuenta_gasto_financiero", None),
     ("Código Cuenta Pasivo", "codigo_cuenta_pasivo", None),
+    ("Tasa Seguro Mensual", "tasa_seguro_mensual", "0.000000"),
+    ("Código Cuenta Seguro", "codigo_cuenta_seguro", None),
+    ("Comisión Fija por Cuota", "monto_comision_fija", excel_export.FORMATO_MONEDA),
+    ("Código Cuenta Comisión", "codigo_cuenta_comision", None),
     ("Centro de Costo", "centro_costo", None),
 ]
 _EJEMPLO_CREDITOS = {
@@ -2905,6 +2938,10 @@ _EJEMPLO_CREDITOS = {
     "fecha_primera_cuota": "2027-02-01",
     "codigo_cuenta_gasto_financiero": "(código del Plan de Cuentas, ej: 6.5.01.001)",
     "codigo_cuenta_pasivo": "(código del Plan de Cuentas, ej: 2.1.03.001)",
+    "tasa_seguro_mensual": "(opcional, ej: 0.0008 = 0,08% mensual sobre saldo insoluto)",
+    "codigo_cuenta_seguro": "(opcional, obligatoria si informas Tasa Seguro Mensual)",
+    "monto_comision_fija": "(opcional, monto fijo que se repite en cada cuota)",
+    "codigo_cuenta_comision": "(opcional, obligatoria si informas Comisión Fija por Cuota)",
     "centro_costo": "(opcional)",
 }
 _INSTRUCTIVO_CREDITOS = {
@@ -2938,6 +2975,16 @@ _INSTRUCTIVO_CREDITOS = {
             "imputable ya existente en el Plan de Cuentas (el gasto por interés de este crédito).",
             "Código Cuenta Pasivo: obligatorio. Debe ser un código de cuenta imputable ya "
             "existente en el Plan de Cuentas (el pasivo/deuda de este crédito).",
+            "Tasa Seguro Mensual: opcional (ej: 0,0008 = 0,08% mensual), si el crédito cobra "
+            "seguro de desgravamen. Se calcula sobre el saldo insoluto, igual mecánica que el "
+            "interés. Si se informa, es obligatorio informar también Código Cuenta Seguro.",
+            "Código Cuenta Seguro: obligatorio solo si informaste Tasa Seguro Mensual. Debe ser "
+            "un código de cuenta imputable de Gasto, DISTINTA de la cuenta de Gasto Financiero.",
+            "Comisión Fija por Cuota: opcional, si el crédito cobra una comisión de "
+            "administración fija (igual monto en cada cuota). Si se informa, es obligatorio "
+            "informar también Código Cuenta Comisión.",
+            "Código Cuenta Comisión: obligatorio solo si informaste Comisión Fija por Cuota. "
+            "Debe ser un código de cuenta imputable de Gasto.",
             "Centro de Costo: opcional. Si se informa, debe coincidir con uno ya cargado.",
         ]),
     ],
@@ -2967,6 +3014,10 @@ def _fila_a_datos_credito(valores):
         "fecha_primera_cuota": carga_masiva.valor_texto(valores, "Fecha Primera Cuota"),
         "codigo_cuenta_gasto_financiero": carga_masiva.valor_texto(valores, "Código Cuenta Gasto Financiero"),
         "codigo_cuenta_pasivo": carga_masiva.valor_texto(valores, "Código Cuenta Pasivo"),
+        "tasa_seguro_mensual": carga_masiva.valor_numero(valores, "Tasa Seguro Mensual") or 0,
+        "codigo_cuenta_seguro": carga_masiva.valor_texto(valores, "Código Cuenta Seguro"),
+        "monto_comision_fija": carga_masiva.valor_numero(valores, "Comisión Fija por Cuota") or 0,
+        "codigo_cuenta_comision": carga_masiva.valor_texto(valores, "Código Cuenta Comisión"),
         "centro_costo": carga_masiva.valor_texto(valores, "Centro de Costo"),
     }
 
@@ -3006,6 +3057,30 @@ def _validar_fila_credito(conn, datos, vistos):
         return f"La cuenta de Pasivo '{datos['codigo_cuenta_pasivo']}' no existe o no es imputable"
     datos["_id_cuenta_pasivo"] = cuenta_pasivo["id_cuenta"]
 
+    datos["_id_cuenta_seguro"] = None
+    if datos["tasa_seguro_mensual"]:
+        if not datos.get("codigo_cuenta_seguro"):
+            return "Informaste Tasa Seguro Mensual: falta el Código Cuenta Seguro"
+        cuenta_seguro = db.fetch_one_dict(
+            conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+            (datos["codigo_cuenta_seguro"],),
+        )
+        if not cuenta_seguro:
+            return f"La cuenta de Seguro '{datos['codigo_cuenta_seguro']}' no existe o no es imputable"
+        datos["_id_cuenta_seguro"] = cuenta_seguro["id_cuenta"]
+
+    datos["_id_cuenta_comision"] = None
+    if datos["monto_comision_fija"]:
+        if not datos.get("codigo_cuenta_comision"):
+            return "Informaste Comisión Fija por Cuota: falta el Código Cuenta Comisión"
+        cuenta_comision = db.fetch_one_dict(
+            conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+            (datos["codigo_cuenta_comision"],),
+        )
+        if not cuenta_comision:
+            return f"La cuenta de Comisión '{datos['codigo_cuenta_comision']}' no existe o no es imputable"
+        datos["_id_cuenta_comision"] = cuenta_comision["id_cuenta"]
+
     datos["_id_centro_costo"] = None
     if datos.get("centro_costo"):
         cc = db.fetch_one_dict(conn, "SELECT id_centro_costo FROM tbl_centros_costo WHERE nombre_cc = ?", (datos["centro_costo"],))
@@ -3029,14 +3104,17 @@ def carga_masiva_creditos():
             """INSERT INTO tbl_creditos_prestamos
                (descripcion, id_tercero, monto_original, saldo_insoluto_inicial, tasa_interes_mensual,
                 plazo_cuotas, fecha_primera_cuota, tipo_amortizacion, id_cuenta_gasto_financiero,
-                id_cuenta_pasivo, id_centro_costo)
+                id_cuenta_pasivo, tasa_seguro_mensual, monto_comision_fija, id_cuenta_seguro,
+                id_cuenta_comision, id_centro_costo)
                OUTPUT INSERTED.id_credito
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'FRANCES', ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'FRANCES', ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datos["descripcion"], datos["_id_tercero"], float(datos["monto_original"]),
                 float(datos["saldo_insoluto_inicial"]), float(datos["tasa_interes_mensual"]),
                 int(datos["plazo_cuotas"]), datos["fecha_primera_cuota"],
-                datos["_id_cuenta_gasto_financiero"], datos["_id_cuenta_pasivo"], datos["_id_centro_costo"],
+                datos["_id_cuenta_gasto_financiero"], datos["_id_cuenta_pasivo"],
+                float(datos["tasa_seguro_mensual"]), float(datos["monto_comision_fija"]),
+                datos["_id_cuenta_seguro"], datos["_id_cuenta_comision"], datos["_id_centro_costo"],
             ),
         )
         id_credito = cur.fetchone()[0]
@@ -3044,15 +3122,18 @@ def carga_masiva_creditos():
         cuotas = _calcular_cuotas_frances(
             float(datos["saldo_insoluto_inicial"]), float(datos["tasa_interes_mensual"]),
             int(datos["plazo_cuotas"]), fecha_primera,
+            float(datos["tasa_seguro_mensual"]), float(datos["monto_comision_fija"]),
         )
         for cuota in cuotas:
             conn.execute(
                 """INSERT INTO tbl_credito_cuotas
-                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, saldo_despues)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes,
+                    monto_seguro, monto_comision, saldo_despues)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     id_credito, cuota["numero_cuota"], cuota["fecha_vencimiento"],
-                    float(cuota["monto_capital"]), float(cuota["monto_interes"]), float(cuota["saldo_despues"]),
+                    float(cuota["monto_capital"]), float(cuota["monto_interes"]),
+                    float(cuota["monto_seguro"]), float(cuota["monto_comision"]), float(cuota["saldo_despues"]),
                 ),
             )
 
@@ -3349,10 +3430,15 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
             acc.sumar("SIN_CLASIFICAR", _CLAVE_SIN_CLASIFICAR, "Movimientos de Caja sin documento ni cuenta asignada", periodo, signo * monto)
 
     # Fase B -- Créditos/Préstamos: cada cuota pendiente (o aplicación real)
-    # se reparte en interés (Gastos) + capital (Otros financiamiento),
-    # proporcional al monto relevante, igual patrón que ventas/compras.
-    def repartir_cuota_credito(monto_capital_doc, monto_interes_doc, monto_cuota_doc, monto_relevante,
-                                fecha_evento, id_cuenta_gasto_financiero, id_cuenta_pasivo):
+    # se reparte en interés + seguro + comisión (Gastos, cada uno a su propia
+    # cuenta) + capital (Otros financiamiento), proporcional al monto
+    # relevante, igual patrón que ventas/compras. Seguro y comisión son
+    # opcionales -- Fase B2 (2026-12-05): si el crédito no tiene cuenta de
+    # seguro/comisión asignada (créditos cargados antes de B2, o que no
+    # aplican), simplemente no suman nada.
+    def repartir_cuota_credito(monto_capital_doc, monto_interes_doc, monto_seguro_doc, monto_comision_doc,
+                                monto_cuota_doc, monto_relevante, fecha_evento,
+                                id_cuenta_gasto_financiero, id_cuenta_pasivo, id_cuenta_seguro, id_cuenta_comision):
         monto_cuota_doc = float(monto_cuota_doc or 0)
         if monto_cuota_doc <= 0 or monto_relevante <= 0:
             return
@@ -3360,29 +3446,38 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
         periodo = _periodo_clave(fecha_evento, modo)
         interes_relevante = float(monto_interes_doc or 0) * frac
         capital_relevante = float(monto_capital_doc or 0) * frac
+        seguro_relevante = float(monto_seguro_doc or 0) * frac
+        comision_relevante = float(monto_comision_doc or 0) * frac
         if interes_relevante:
             acc.sumar("GASTOS", id_cuenta_gasto_financiero, nombre_de_cuenta(id_cuenta_gasto_financiero), periodo, -interes_relevante)
         if capital_relevante:
             acc.sumar("OTROS_FINANCIAMIENTO", id_cuenta_pasivo, nombre_de_cuenta(id_cuenta_pasivo), periodo, -capital_relevante)
+        if seguro_relevante and id_cuenta_seguro:
+            acc.sumar("GASTOS", id_cuenta_seguro, nombre_de_cuenta(id_cuenta_seguro), periodo, -seguro_relevante)
+        if comision_relevante and id_cuenta_comision:
+            acc.sumar("GASTOS", id_cuenta_comision, nombre_de_cuenta(id_cuenta_comision), periodo, -comision_relevante)
 
     for cu in db.fetch_dicts(
         conn,
-        """SELECT id_cuota, monto_capital, monto_interes, monto_cuota, saldo_pendiente, fecha_vencimiento,
-                  id_cuenta_gasto_financiero, id_cuenta_pasivo
+        """SELECT id_cuota, monto_capital, monto_interes, monto_seguro, monto_comision, monto_cuota,
+                  saldo_pendiente, fecha_vencimiento,
+                  id_cuenta_gasto_financiero, id_cuenta_pasivo, id_cuenta_seguro, id_cuenta_comision
            FROM vw_credito_cuotas_pendientes
            WHERE saldo_pendiente > 0""",
     ):
         fv = _a_date(cu["fecha_vencimiento"])
         fecha_evento = fv if fv and fv >= hoy else hoy
         repartir_cuota_credito(
-            cu["monto_capital"], cu["monto_interes"], cu["monto_cuota"], float(cu["saldo_pendiente"]),
-            fecha_evento, cu["id_cuenta_gasto_financiero"], cu["id_cuenta_pasivo"],
+            cu["monto_capital"], cu["monto_interes"], cu["monto_seguro"], cu["monto_comision"],
+            cu["monto_cuota"], float(cu["saldo_pendiente"]), fecha_evento,
+            cu["id_cuenta_gasto_financiero"], cu["id_cuenta_pasivo"], cu["id_cuenta_seguro"], cu["id_cuenta_comision"],
         )
 
     for a in db.fetch_dicts(
         conn,
-        """SELECT ap.monto_aplicado, m.fecha_movimiento, cu.monto_capital, cu.monto_interes, cu.monto_cuota,
-                  cr.id_cuenta_gasto_financiero, cr.id_cuenta_pasivo
+        """SELECT ap.monto_aplicado, m.fecha_movimiento, cu.monto_capital, cu.monto_interes,
+                  cu.monto_seguro, cu.monto_comision, cu.monto_cuota,
+                  cr.id_cuenta_gasto_financiero, cr.id_cuenta_pasivo, cr.id_cuenta_seguro, cr.id_cuenta_comision
            FROM tbl_aplicaciones_pago ap
            INNER JOIN tbl_movimientos_caja m ON m.id_movimiento = ap.id_movimiento
            INNER JOIN tbl_credito_cuotas cu ON cu.id_cuota = ap.id_cuota_credito
@@ -3390,8 +3485,9 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
            WHERE ap.estado_activo = 1 AND ap.tipo_documento = 'CUOTA_CREDITO'""",
     ):
         repartir_cuota_credito(
-            a["monto_capital"], a["monto_interes"], a["monto_cuota"], float(a["monto_aplicado"]),
-            a["fecha_movimiento"], a["id_cuenta_gasto_financiero"], a["id_cuenta_pasivo"],
+            a["monto_capital"], a["monto_interes"], a["monto_seguro"], a["monto_comision"],
+            a["monto_cuota"], float(a["monto_aplicado"]), a["fecha_movimiento"],
+            a["id_cuenta_gasto_financiero"], a["id_cuenta_pasivo"], a["id_cuenta_seguro"], a["id_cuenta_comision"],
         )
 
     return periodos, acc, iva_por_periodo

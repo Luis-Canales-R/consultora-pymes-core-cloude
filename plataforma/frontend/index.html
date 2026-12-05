@@ -416,6 +416,14 @@
           <label>Cuenta Pasivo (capital/deuda)
             <select name="id_cuenta_pasivo" class="plan-cuentas-select" required></select>
           </label>
+          <label>Tasa de seguro mensual (opcional, sobre saldo insoluto — ej: 0.0008 = 0.08%) <input type="number" step="0.0000001" name="tasa_seguro_mensual" value="0"></label>
+          <label>Cuenta Gasto Seguro (obligatoria si hay tasa de seguro)
+            <select name="id_cuenta_seguro" class="plan-cuentas-select"><option value="">(no aplica)</option></select>
+          </label>
+          <label>Comisión fija por cuota (opcional) <input type="number" step="0.01" name="monto_comision_fija" value="0"></label>
+          <label>Cuenta Gasto Comisión (obligatoria si hay comisión fija)
+            <select name="id_cuenta_comision" class="plan-cuentas-select"><option value="">(no aplica)</option></select>
+          </label>
           <label>Centro de costo
             <select name="id_centro_costo"><option value="">(sin asignar)</option></select>
           </label>
@@ -423,11 +431,12 @@
           <button type="submit">Guardar crédito</button>
           <span class="form-msg" id="msg-credito"></span>
         </form>
+        <p class="hint">Seguro y comisión son opcionales: casi todo crédito de consumo/hipotecario chileno cobra, además del interés, un seguro de desgravamen (% mensual sobre el saldo insoluto, misma mecánica que el interés) y/o una comisión de administración (monto fijo igual en cada cuota). Ambos se contabilizan como Gasto, pero en su PROPIA cuenta — no se mezclan con el Gasto Financiero por intereses.</p>
 
         <div id="panel-preview-amortizacion" style="display:none">
           <h4>Previsualización de cuotas</h4>
           <table class="data-table" id="tabla-preview-amortizacion">
-            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Cuota</th><th>Saldo después</th></tr></thead>
+            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Seguro</th><th>Comisión</th><th>Cuota</th><th>Saldo después</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -451,7 +460,7 @@
         <div class="panel" id="panel-cuotas-credito" style="display:none;">
           <h4 id="cuotas-credito-titulo">Cuotas del crédito</h4>
           <table class="data-table" id="tabla-cuotas-credito">
-            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Cuota</th><th>Aplicado</th><th>Saldo pendiente</th><th>Estado</th><th></th></tr></thead>
+            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Seguro</th><th>Comisión</th><th>Cuota</th><th>Aplicado</th><th>Saldo pendiente</th><th>Estado</th><th></th></tr></thead>
             <tbody></tbody>
           </table>
           <button type="button" id="cuotas-credito-cerrar">Cerrar</button>
