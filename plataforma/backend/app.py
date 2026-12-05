@@ -11,6 +11,7 @@ Caja). Usa SQLite localmente (ver db.py); ver ese archivo para el modo
 producción contra SQL Server.
 """
 
+import calendar
 import os
 import sqlite3
 from datetime import date, timedelta
@@ -2224,9 +2225,10 @@ def listar_aplicaciones_pago():
     id_movimiento = request.args.get("id_movimiento")
     id_venta_devengada = request.args.get("id_venta_devengada")
     id_orden_compra = request.args.get("id_orden_compra")
+    id_cuota_credito = request.args.get("id_cuota_credito")
     conn = db.get_conn()
     sql = """SELECT ap.id_aplicacion, ap.id_movimiento, ap.tipo_documento, ap.id_venta_devengada,
-                     ap.id_orden_compra, ap.monto_aplicado, ap.fecha_aplicacion, ap.observacion
+                     ap.id_orden_compra, ap.id_cuota_credito, ap.monto_aplicado, ap.fecha_aplicacion, ap.observacion
               FROM tbl_aplicaciones_pago ap
               WHERE ap.estado_activo = 1"""
     params = []
@@ -2239,6 +2241,9 @@ def listar_aplicaciones_pago():
     if id_orden_compra:
         sql += " AND ap.id_orden_compra = ?"
         params.append(id_orden_compra)
+    if id_cuota_credito:
+        sql += " AND ap.id_cuota_credito = ?"
+        params.append(id_cuota_credito)
     sql += " ORDER BY ap.fecha_aplicacion DESC"
     rows = db.fetch_dicts(conn, sql, tuple(params))
     conn.close()
@@ -2261,14 +2266,17 @@ def crear_aplicacion_pago():
     if missing:
         return error(missing)
     tipo_documento = payload["tipo_documento"]
-    if tipo_documento not in ("VENTA", "COMPRA"):
-        return error("tipo_documento debe ser 'VENTA' o 'COMPRA'.")
+    if tipo_documento not in ("VENTA", "COMPRA", "CUOTA_CREDITO"):
+        return error("tipo_documento debe ser 'VENTA', 'COMPRA' o 'CUOTA_CREDITO'.")
     id_venta_devengada = payload.get("id_venta_devengada")
     id_orden_compra = payload.get("id_orden_compra")
+    id_cuota_credito = payload.get("id_cuota_credito")
     if tipo_documento == "VENTA" and not id_venta_devengada:
         return error("Falta id_venta_devengada.")
     if tipo_documento == "COMPRA" and not id_orden_compra:
         return error("Falta id_orden_compra.")
+    if tipo_documento == "CUOTA_CREDITO" and not id_cuota_credito:
+        return error("Falta id_cuota_credito.")
     try:
         monto_aplicado = float(payload["monto_aplicado"])
     except (TypeError, ValueError):
@@ -2284,6 +2292,7 @@ def crear_aplicacion_pago():
         )
         if not movimiento:
             raise ValueError("El movimiento de Caja indicado no existe.")
+        # Una cuota de crédito siempre se paga con un EGRESO, igual que una Compra.
         tipo_flujo_esperado = "INGRESO" if tipo_documento == "VENTA" else "EGRESO"
         if movimiento["tipo_flujo"] != tipo_flujo_esperado:
             raise ValueError(
@@ -2300,10 +2309,15 @@ def crear_aplicacion_pago():
                 conn, "SELECT saldo_pendiente FROM vw_cuentas_por_cobrar WHERE id_venta_devengada = ?",
                 (id_venta_devengada,),
             )
-        else:
+        elif tipo_documento == "COMPRA":
             doc = db.fetch_one_dict(
                 conn, "SELECT saldo_pendiente FROM vw_cuentas_por_pagar WHERE id_orden_compra = ?",
                 (id_orden_compra,),
+            )
+        else:
+            doc = db.fetch_one_dict(
+                conn, "SELECT saldo_pendiente FROM vw_credito_cuotas_pendientes WHERE id_cuota = ?",
+                (id_cuota_credito,),
             )
         if not doc:
             raise ValueError("El documento indicado no existe.")
@@ -2314,11 +2328,11 @@ def crear_aplicacion_pago():
 
         cur = conn.execute(
             """INSERT INTO tbl_aplicaciones_pago
-               (id_movimiento, tipo_documento, id_venta_devengada, id_orden_compra, monto_aplicado, observacion)
+               (id_movimiento, tipo_documento, id_venta_devengada, id_orden_compra, id_cuota_credito, monto_aplicado, observacion)
                OUTPUT INSERTED.id_aplicacion
-               VALUES (?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
-                payload["id_movimiento"], tipo_documento, id_venta_devengada, id_orden_compra,
+                payload["id_movimiento"], tipo_documento, id_venta_devengada, id_orden_compra, id_cuota_credito,
                 monto_aplicado, payload.get("observacion"),
             ),
         )
@@ -2367,6 +2381,355 @@ def desactivar_aplicacion_pago(id_aplicacion):
     return jsonify({"ok": True})
 
 
+# --- Fase B: Compromisos recurrentes (plantilla de documento recurrente) --
+# Patrón estándar de ERP (Odoo/SAP/QuickBooks "recurring vendor bill"): no
+# se inventa un motor de conciliación nuevo -- este catálogo solo GENERA
+# documentos reales de Compras y Gastos con fecha de vencimiento futura,
+# que de ahí en adelante son compras normales (Cuentas por Pagar, aplicación
+# de pagos parcial/total, todo el motor de la Fase A sin cambios).
+
+_MESES_POR_PERIODICIDAD = {"MENSUAL": 1, "BIMESTRAL": 2, "TRIMESTRAL": 3, "SEMESTRAL": 6, "ANUAL": 12}
+
+
+def _sumar_meses(fecha, meses):
+    total_mes = fecha.month - 1 + meses
+    anio = fecha.year + total_mes // 12
+    mes = total_mes % 12 + 1
+    dia = min(fecha.day, calendar.monthrange(anio, mes)[1])
+    return date(anio, mes, dia)
+
+
+@app.route("/api/compromisos-recurrentes", methods=["GET"])
+def listar_compromisos_recurrentes():
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    rows = db.fetch_dicts(
+        conn,
+        """SELECT cr.id_compromiso, cr.descripcion, cr.id_tercero, t.razon_social AS tercero,
+                  cr.id_item, p.nombre AS item, cr.monto_estimado, cr.periodicidad, cr.dias_plazo_pago,
+                  cr.fecha_proxima_generacion, cr.fecha_termino, cr.meses_anticipacion,
+                  cr.id_centro_costo, cc.nombre_cc AS centro_costo, cr.activo
+           FROM tbl_compromisos_recurrentes cr
+           LEFT JOIN tbl_terceros t ON t.id_tercero = cr.id_tercero
+           LEFT JOIN tbl_productos_servicios p ON p.id_item = cr.id_item
+           LEFT JOIN tbl_centros_costo cc ON cc.id_centro_costo = cr.id_centro_costo
+           ORDER BY cr.activo DESC, cr.descripcion""",
+    )
+    conn.close()
+    return jsonify(rows)
+
+
+@app.route("/api/compromisos-recurrentes", methods=["POST"])
+def crear_compromiso_recurrente():
+    err = _requiere_mssql()
+    if err:
+        return err
+    payload = request.get_json(force=True)
+    missing = require_fields(
+        payload, ["descripcion", "id_tercero", "id_item", "monto_estimado", "periodicidad", "fecha_proxima_generacion"]
+    )
+    if missing:
+        return error(missing)
+    if payload["periodicidad"] not in _MESES_POR_PERIODICIDAD:
+        return error("periodicidad debe ser una de: " + ", ".join(_MESES_POR_PERIODICIDAD))
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            """INSERT INTO tbl_compromisos_recurrentes
+               (descripcion, id_tercero, id_item, monto_estimado, periodicidad, dias_plazo_pago,
+                fecha_proxima_generacion, fecha_termino, meses_anticipacion, id_centro_costo)
+               OUTPUT INSERTED.id_compromiso
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                payload["descripcion"], payload["id_tercero"], payload["id_item"],
+                float(payload["monto_estimado"]), payload["periodicidad"],
+                int(payload.get("dias_plazo_pago", 0)), payload["fecha_proxima_generacion"],
+                payload.get("fecha_termino"), int(payload.get("meses_anticipacion", 3)),
+                payload.get("id_centro_costo"),
+            ),
+        )
+        id_compromiso = cur.fetchone()[0]
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        return error(f"No se pudo crear el compromiso: {exc}")
+    conn.close()
+    return jsonify({"id_compromiso": id_compromiso}), 201
+
+
+@app.route("/api/compromisos-recurrentes/<int:id_compromiso>", methods=["PUT"])
+def editar_compromiso_recurrente(id_compromiso):
+    err = _requiere_mssql()
+    if err:
+        return err
+    payload = request.get_json(force=True)
+    campos_editables = (
+        "descripcion", "id_tercero", "id_item", "monto_estimado", "periodicidad", "dias_plazo_pago",
+        "fecha_proxima_generacion", "fecha_termino", "meses_anticipacion", "id_centro_costo", "activo",
+    )
+    conn = db.get_conn()
+    try:
+        existente = db.fetch_one_dict(
+            conn, "SELECT id_compromiso FROM tbl_compromisos_recurrentes WHERE id_compromiso = ?", (id_compromiso,)
+        )
+        if not existente:
+            raise ValueError("El compromiso no existe.")
+        sets, valores = [], []
+        for campo in campos_editables:
+            if campo in payload:
+                sets.append(f"{campo} = ?")
+                valores.append(payload[campo])
+        if sets:
+            valores.append(id_compromiso)
+            conn.execute(f"UPDATE tbl_compromisos_recurrentes SET {', '.join(sets)} WHERE id_compromiso = ?", tuple(valores))
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        return error(f"No se pudo editar el compromiso: {exc}")
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/compromisos-recurrentes/generar", methods=["POST"])
+def generar_compromisos_recurrentes():
+    """Genera (si falta) los próximos documentos de Compra/Gasto pendientes
+    de cada compromiso activo, hasta cubrir sus meses_anticipacion hacia
+    adelante. Idempotente: nunca repite un folio ya generado
+    (tbl_compromisos_generados) aunque se apriete el botón varias veces."""
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    generados = []
+    try:
+        compromisos = db.fetch_dicts(
+            conn,
+            """SELECT cr.id_compromiso, cr.descripcion, t.razon_social AS tercero, p.nombre AS item,
+                      cr.monto_estimado, cr.periodicidad, cr.dias_plazo_pago, cr.fecha_proxima_generacion,
+                      cr.fecha_termino, cr.meses_anticipacion, cr.id_centro_costo
+               FROM tbl_compromisos_recurrentes cr
+               INNER JOIN tbl_terceros t ON t.id_tercero = cr.id_tercero
+               INNER JOIN tbl_productos_servicios p ON p.id_item = cr.id_item
+               WHERE cr.activo = 1""",
+        )
+        hoy = date.today()
+        for c in compromisos:
+            paso_meses = _MESES_POR_PERIODICIDAD[c["periodicidad"]]
+            limite = _sumar_meses(hoy, c["meses_anticipacion"])
+            fecha_emision = _a_date(c["fecha_proxima_generacion"])
+            fecha_termino = _a_date(c["fecha_termino"]) if c["fecha_termino"] else None
+            while fecha_emision <= limite and (fecha_termino is None or fecha_emision <= fecha_termino):
+                folio_oc = f"COMP-{c['id_compromiso']}-{fecha_emision:%Y%m}"
+                ya_generado = db.fetch_one_dict(conn, "SELECT 1 FROM tbl_compromisos_generados WHERE folio_oc = ?", (folio_oc,))
+                if not ya_generado:
+                    _ejecutar_linea_compra_mssql(
+                        conn, folio_oc, fecha_emision.isoformat(), c["tercero"], c["item"],
+                        1, float(c["monto_estimado"]), "RECIBIDA", c["id_centro_costo"], None,
+                    )
+                    fecha_vencimiento_pago = fecha_emision + timedelta(days=int(c["dias_plazo_pago"] or 0))
+                    conn.execute(
+                        "UPDATE tbl_ordenes_compra SET fecha_vencimiento_pago = ? WHERE folio_oc = ?",
+                        (fecha_vencimiento_pago.isoformat(), folio_oc),
+                    )
+                    conn.execute(
+                        "INSERT INTO tbl_compromisos_generados (id_compromiso, folio_oc, fecha_emision_generada) VALUES (?, ?, ?)",
+                        (c["id_compromiso"], folio_oc, fecha_emision.isoformat()),
+                    )
+                    generados.append({"compromiso": c["descripcion"], "folio_oc": folio_oc, "fecha_emision": fecha_emision.isoformat()})
+                fecha_emision = _sumar_meses(fecha_emision, paso_meses)
+            conn.execute(
+                "UPDATE tbl_compromisos_recurrentes SET fecha_proxima_generacion = ? WHERE id_compromiso = ?",
+                (fecha_emision.isoformat(), c["id_compromiso"]),
+            )
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        return error(f"No se pudieron generar los compromisos: {exc}")
+    conn.close()
+    return jsonify({"generados": generados, "total": len(generados)})
+
+
+# --- Fase B: Créditos / Préstamos + tabla de amortización -----------------
+# Una cuota mezcla Capital (reduce un Pasivo) e Interés (Gasto Financiero
+# real) -- por eso NO se generan como Compra/Gasto (eso distorsionaría el
+# Estado de Resultados cargando todo el monto a una cuenta de gasto). Tienen
+# su propia tabla de "documento pendiente" (tbl_credito_cuotas) y se pagan
+# con el mismo motor de aplicación de pagos de la Fase A (tipo_documento =
+# 'CUOTA_CREDITO').
+
+def _calcular_cuotas_frances(monto, tasa_mensual, plazo, fecha_primera_cuota):
+    """Sistema francés: cuota fija, interés decreciente sobre saldo
+    insoluto. Devuelve una lista de dicts (numero_cuota, fecha_vencimiento,
+    monto_capital, monto_interes, saldo_despues)."""
+    if tasa_mensual == 0:
+        cuota_fija = round(monto / plazo, 2)
+    else:
+        factor = (1 + tasa_mensual) ** plazo
+        cuota_fija = round(monto * (tasa_mensual * factor) / (factor - 1), 2)
+    saldo = monto
+    cuotas = []
+    fecha = fecha_primera_cuota
+    for n in range(1, plazo + 1):
+        interes = round(saldo * tasa_mensual, 2)
+        capital = cuota_fija - interes if n < plazo else saldo  # última cuota ajusta redondeos
+        saldo = round(saldo - capital, 2)
+        cuotas.append({
+            "numero_cuota": n, "fecha_vencimiento": fecha.isoformat(),
+            "monto_capital": round(capital, 2), "monto_interes": round(interes, 2),
+            "saldo_despues": saldo,
+        })
+        fecha = _sumar_meses(fecha, 1)
+    return cuotas
+
+
+@app.route("/api/creditos", methods=["GET"])
+def listar_creditos():
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    rows = db.fetch_dicts(
+        conn,
+        """SELECT cr.id_credito, cr.descripcion, cr.id_tercero, t.razon_social AS tercero,
+                  cr.monto_original, cr.saldo_insoluto_inicial, cr.tasa_interes_mensual, cr.plazo_cuotas,
+                  cr.fecha_primera_cuota, cr.tipo_amortizacion, cr.id_cuenta_gasto_financiero,
+                  cr.id_cuenta_pasivo, cr.id_centro_costo, cr.activo,
+                  ISNULL(p.pendientes, 0) AS cuotas_pendientes, ISNULL(p.saldo_pendiente_total, 0) AS saldo_pendiente_total
+           FROM tbl_creditos_prestamos cr
+           LEFT JOIN (
+               SELECT id_credito, COUNT(*) AS pendientes, SUM(saldo_pendiente) AS saldo_pendiente_total
+               FROM vw_credito_cuotas_pendientes
+               WHERE saldo_pendiente > 0
+               GROUP BY id_credito
+           ) p ON p.id_credito = cr.id_credito
+           ORDER BY cr.activo DESC, cr.descripcion""",
+    )
+    conn.close()
+    return jsonify(rows)
+
+
+@app.route("/api/creditos", methods=["POST"])
+def crear_credito():
+    """Crea el crédito y calcula/inserta toda su tabla de amortización de
+    una vez (sistema francés automático, o cuotas manuales si
+    tipo_amortizacion = 'MANUAL' y se envía payload['cuotas'])."""
+    err = _requiere_mssql()
+    if err:
+        return err
+    payload = request.get_json(force=True)
+    missing = require_fields(
+        payload,
+        ["descripcion", "id_tercero", "monto_original", "saldo_insoluto_inicial", "tasa_interes_mensual",
+         "plazo_cuotas", "fecha_primera_cuota", "tipo_amortizacion", "id_cuenta_gasto_financiero", "id_cuenta_pasivo"],
+    )
+    if missing:
+        return error(missing)
+    if payload["tipo_amortizacion"] not in ("FRANCES", "MANUAL"):
+        return error("tipo_amortizacion debe ser 'FRANCES' o 'MANUAL'.")
+    if payload["tipo_amortizacion"] == "MANUAL" and not payload.get("cuotas"):
+        return error("Falta 'cuotas' (lista) para tipo_amortizacion MANUAL.")
+
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            """INSERT INTO tbl_creditos_prestamos
+               (descripcion, id_tercero, monto_original, saldo_insoluto_inicial, tasa_interes_mensual,
+                plazo_cuotas, fecha_primera_cuota, tipo_amortizacion, id_cuenta_gasto_financiero,
+                id_cuenta_pasivo, id_centro_costo)
+               OUTPUT INSERTED.id_credito
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                payload["descripcion"], payload["id_tercero"], float(payload["monto_original"]),
+                float(payload["saldo_insoluto_inicial"]), float(payload["tasa_interes_mensual"]),
+                int(payload["plazo_cuotas"]), payload["fecha_primera_cuota"], payload["tipo_amortizacion"],
+                payload["id_cuenta_gasto_financiero"], payload["id_cuenta_pasivo"], payload.get("id_centro_costo"),
+            ),
+        )
+        id_credito = cur.fetchone()[0]
+
+        if payload["tipo_amortizacion"] == "FRANCES":
+            fecha_primera = date.fromisoformat(payload["fecha_primera_cuota"])
+            cuotas = _calcular_cuotas_frances(
+                float(payload["saldo_insoluto_inicial"]), float(payload["tasa_interes_mensual"]),
+                int(payload["plazo_cuotas"]), fecha_primera,
+            )
+        else:
+            cuotas = payload["cuotas"]
+
+        for cuota in cuotas:
+            conn.execute(
+                """INSERT INTO tbl_credito_cuotas
+                   (id_credito, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, saldo_despues)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    id_credito, cuota["numero_cuota"], cuota["fecha_vencimiento"],
+                    float(cuota["monto_capital"]), float(cuota["monto_interes"]), float(cuota["saldo_despues"]),
+                ),
+            )
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        return error(f"No se pudo crear el crédito: {exc}")
+    conn.close()
+    return jsonify({"id_credito": id_credito, "cuotas_generadas": len(cuotas)}), 201
+
+
+@app.route("/api/creditos/simular-amortizacion", methods=["POST"])
+def simular_amortizacion():
+    """Devuelve la tabla de amortización SIN guardar nada -- para
+    previsualizar en pantalla antes de confirmar la creación del crédito."""
+    payload = request.get_json(force=True)
+    missing = require_fields(payload, ["monto_original", "tasa_interes_mensual", "plazo_cuotas", "fecha_primera_cuota"])
+    if missing:
+        return error(missing)
+    try:
+        fecha_primera = date.fromisoformat(payload["fecha_primera_cuota"])
+        cuotas = _calcular_cuotas_frances(
+            float(payload["monto_original"]), float(payload["tasa_interes_mensual"]),
+            int(payload["plazo_cuotas"]), fecha_primera,
+        )
+    except Exception as exc:
+        return error(f"No se pudo simular la amortización: {exc}")
+    return jsonify({"cuotas": cuotas})
+
+
+@app.route("/api/creditos/<int:id_credito>/cuotas", methods=["GET"])
+def listar_cuotas_credito(id_credito):
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    rows = db.fetch_dicts(
+        conn,
+        """SELECT id_cuota, numero_cuota, fecha_vencimiento, monto_capital, monto_interes, monto_cuota,
+                  monto_aplicado, saldo_pendiente, estado_pago
+           FROM vw_credito_cuotas_pendientes
+           WHERE id_credito = ?
+           ORDER BY numero_cuota""",
+        (id_credito,),
+    )
+    conn.close()
+    return jsonify(rows)
+
+
 # --- Flujo de Caja Proyectado -- cascada por cuenta contable --------------
 # Rediseño 2026-11-25 a pedido del usuario: no quiere filas=fechas, quiere
 # una cascada tipo Estado de Resultados (Ingresos -> Costos -> Gastos ->
@@ -2398,6 +2761,21 @@ def desactivar_aplicacion_pago(id_aplicacion):
 #   (sql/flujo_caja_cuenta_manual_movimiento.sql), en la sección "Otros
 #   movimientos (financiamiento / patrimonio)". Sin esa cuenta asignada,
 #   caen en "Sin clasificar" (alerta de dato a corregir).
+#
+# Fase B (2026-12-05) -- Compromisos recurrentes y Creditos/Prestamos:
+# - Compromisos recurrentes (arriendos, servicios, sueldos): se modelan
+#   como una "plantilla de documento recurrente" (tbl_compromisos_
+#   recurrentes) que GENERA documentos reales de Compras y Gastos (ver
+#   /api/compromisos-recurrentes/generar). No necesitan logica nueva aca --
+#   ya aparecen solos en Costos o Gastos (segun su cuenta real mapeada) a
+#   traves del mismo bloque de vw_cuentas_por_pagar de arriba. Ya no existe
+#   una seccion "Compromisos" separada en la cascada.
+# - Creditos/Prestamos: una cuota mezcla Capital (reduce un Pasivo, no es
+#   Gasto) e Interes (si es Gasto Financiero). Por eso NO se generan como
+#   Compra/Gasto -- tienen su propia tabla de pendientes
+#   (vw_credito_cuotas_pendientes) y se reparten en 2 cada una: el interes
+#   va a Gastos (cuenta de Gasto Financiero del credito) y el capital va a
+#   "Otros movimientos (financiamiento)" (cuenta de Pasivo del credito).
 
 _CUENTA_DEFAULT_INGRESO_CODIGO = "4.1.01.003"
 _CUENTA_DEFAULT_COSTO_GASTO_CODIGO = "6.2.01.005"
@@ -2631,16 +3009,65 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
         else:
             acc.sumar("SIN_CLASIFICAR", _CLAVE_SIN_CLASIFICAR, "Movimientos de Caja sin documento ni cuenta asignada", periodo, signo * monto)
 
+    # Fase B -- Créditos/Préstamos: cada cuota pendiente (o aplicación real)
+    # se reparte en interés (Gastos) + capital (Otros financiamiento),
+    # proporcional al monto relevante, igual patrón que ventas/compras.
+    def repartir_cuota_credito(monto_capital_doc, monto_interes_doc, monto_cuota_doc, monto_relevante,
+                                fecha_evento, id_cuenta_gasto_financiero, id_cuenta_pasivo):
+        monto_cuota_doc = float(monto_cuota_doc or 0)
+        if monto_cuota_doc <= 0 or monto_relevante <= 0:
+            return
+        frac = monto_relevante / monto_cuota_doc
+        periodo = _periodo_clave(fecha_evento, modo)
+        interes_relevante = float(monto_interes_doc or 0) * frac
+        capital_relevante = float(monto_capital_doc or 0) * frac
+        if interes_relevante:
+            acc.sumar("GASTOS", id_cuenta_gasto_financiero, nombre_de_cuenta(id_cuenta_gasto_financiero), periodo, -interes_relevante)
+        if capital_relevante:
+            acc.sumar("OTROS_FINANCIAMIENTO", id_cuenta_pasivo, nombre_de_cuenta(id_cuenta_pasivo), periodo, -capital_relevante)
+
+    for cu in db.fetch_dicts(
+        conn,
+        """SELECT id_cuota, monto_capital, monto_interes, monto_cuota, saldo_pendiente, fecha_vencimiento,
+                  id_cuenta_gasto_financiero, id_cuenta_pasivo
+           FROM vw_credito_cuotas_pendientes
+           WHERE saldo_pendiente > 0""",
+    ):
+        fv = _a_date(cu["fecha_vencimiento"])
+        fecha_evento = fv if fv and fv >= hoy else hoy
+        repartir_cuota_credito(
+            cu["monto_capital"], cu["monto_interes"], cu["monto_cuota"], float(cu["saldo_pendiente"]),
+            fecha_evento, cu["id_cuenta_gasto_financiero"], cu["id_cuenta_pasivo"],
+        )
+
+    for a in db.fetch_dicts(
+        conn,
+        """SELECT ap.monto_aplicado, m.fecha_movimiento, cu.monto_capital, cu.monto_interes, cu.monto_cuota,
+                  cr.id_cuenta_gasto_financiero, cr.id_cuenta_pasivo
+           FROM tbl_aplicaciones_pago ap
+           INNER JOIN tbl_movimientos_caja m ON m.id_movimiento = ap.id_movimiento
+           INNER JOIN tbl_credito_cuotas cu ON cu.id_cuota = ap.id_cuota_credito
+           INNER JOIN tbl_creditos_prestamos cr ON cr.id_credito = cu.id_credito
+           WHERE ap.estado_activo = 1 AND ap.tipo_documento = 'CUOTA_CREDITO'""",
+    ):
+        repartir_cuota_credito(
+            a["monto_capital"], a["monto_interes"], a["monto_cuota"], float(a["monto_aplicado"]),
+            a["fecha_movimiento"], a["id_cuenta_gasto_financiero"], a["id_cuenta_pasivo"],
+        )
+
     return periodos, acc, iva_por_periodo
 
 
 def _secciones_orden():
+    # Fase B (2026-12-05): ya no existe una sección "Compromisos" separada
+    # -- los compromisos recurrentes (arriendos, servicios, sueldos) se
+    # generan como Compras/Gastos reales y aparecen solos en Costos/Gastos;
+    # el capital de los créditos aparece en "Otros movimientos".
     return [
         ("INGRESOS", "Ingresos"),
         ("COSTOS", "Costos"),
         ("GASTOS", "Gastos"),
-        ("COMPROMISOS", "Compromisos recurrentes (arriendos, servicios, sueldos, créditos -- Fase B, aún no construida)"),
-        ("OTROS_FINANCIAMIENTO", "Otros movimientos (financiamiento / patrimonio)"),
+        ("OTROS_FINANCIAMIENTO", "Otros movimientos (financiamiento / patrimonio / capital de créditos)"),
         ("SIN_CLASIFICAR", "Sin clasificar"),
     ]
 
@@ -2684,7 +3111,6 @@ def _serializar_cascada(periodos, acc, iva_por_periodo, modo, saldo_apertura_ven
             subtotales_seccion["INGRESOS"][p]
             + subtotales_seccion["COSTOS"][p]
             + subtotales_seccion["GASTOS"][p]
-            + subtotales_seccion["COMPROMISOS"][p]
             + subtotales_seccion["OTROS_FINANCIAMIENTO"][p]
             + subtotales_seccion["SIN_CLASIFICAR"][p]
             + iva_por_periodo.get(p, 0.0)

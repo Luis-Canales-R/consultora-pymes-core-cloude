@@ -17,6 +17,7 @@
       <button class="nav-btn" data-view="caja">💰 Caja</button>
       <button class="nav-btn" data-view="cobros-pagos">💵 Cobros y Pagos</button>
       <button class="nav-btn" data-view="flujo-caja">💧 Flujo de Caja</button>
+      <button class="nav-btn" data-view="compromisos-creditos">🏦 Compromisos y Créditos</button>
       <button class="nav-btn" data-view="catalogos">📇 Catálogos</button>
       <button class="nav-btn" data-view="informes">📈 Informes</button>
     </nav>
@@ -321,6 +322,133 @@
           <thead></thead>
           <tbody></tbody>
         </table>
+      </div>
+    </section>
+
+    <!-- FASE B: Compromisos recurrentes (plantilla de documento recurrente) + Créditos/Préstamos -->
+    <section id="view-compromisos-creditos" class="view">
+      <div class="panel-header">
+        <h2>Compromisos y Créditos</h2>
+      </div>
+      <p class="hint">Un compromiso recurrente genera automáticamente documentos reales de Compras y Gastos con su fecha de vencimiento futura — de ahí en adelante se cobran/pagan igual que cualquier otra compra, desde "Cobros y Pagos". Un crédito calcula su tabla de amortización completa al crearlo; cada cuota se paga aplicando un movimiento de Caja, igual que una compra (parcial o total).</p>
+
+      <div class="subnav">
+        <button type="button" class="subnav-btn active" data-subvista-cc="compromisos">Compromisos recurrentes</button>
+        <button type="button" class="subnav-btn" data-subvista-cc="creditos">Créditos / Préstamos</button>
+      </div>
+
+      <!-- SUB-VISTA: Compromisos recurrentes -->
+      <div id="subvista-cc-compromisos" class="subvista-cc">
+        <div class="panel-header">
+          <h3>Compromisos recurrentes</h3>
+          <button type="button" id="btn-generar-compromisos">⚙ Generar documentos pendientes</button>
+        </div>
+        <span class="form-msg" id="msg-generar-compromisos"></span>
+        <form id="form-compromiso" class="form-grid">
+          <label>Descripción <input name="descripcion" required placeholder="Ej: Arriendo Oficina"></label>
+          <label>Proveedor / Acreedor
+            <select name="id_tercero" required></select>
+          </label>
+          <label>Ítem/Servicio (ya debe existir en Productos/Servicios)
+            <select name="id_item" required></select>
+          </label>
+          <label>Monto estimado por periodo <input type="number" step="0.01" name="monto_estimado" required></label>
+          <label>Periodicidad
+            <select name="periodicidad" required>
+              <option value="MENSUAL">Mensual</option>
+              <option value="BIMESTRAL">Bimestral</option>
+              <option value="TRIMESTRAL">Trimestral</option>
+              <option value="SEMESTRAL">Semestral</option>
+              <option value="ANUAL">Anual</option>
+            </select>
+          </label>
+          <label>Días de plazo de pago (desde la emisión) <input type="number" name="dias_plazo_pago" value="0"></label>
+          <label>Próxima fecha a generar <input type="date" name="fecha_proxima_generacion" required></label>
+          <label>Fecha término (opcional, contrato indefinido si se deja vacío) <input type="date" name="fecha_termino"></label>
+          <label>Meses de anticipación a generar <input type="number" name="meses_anticipacion" value="3"></label>
+          <label>Centro de costo
+            <select name="id_centro_costo"><option value="">(sin asignar)</option></select>
+          </label>
+          <button type="submit">Guardar compromiso</button>
+          <span class="form-msg" id="msg-compromiso"></span>
+        </form>
+        <table class="data-table" id="tabla-compromisos">
+          <thead><tr><th>Descripción</th><th>Proveedor</th><th>Ítem</th><th>Monto</th><th>Periodicidad</th><th>Próxima generación</th><th>Término</th><th>Activo</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <!-- SUB-VISTA: Créditos / Préstamos -->
+      <div id="subvista-cc-creditos" class="subvista-cc" style="display:none">
+        <h3>Nuevo crédito / préstamo</h3>
+        <form id="form-credito" class="form-grid">
+          <label>Descripción <input name="descripcion" required placeholder="Ej: Crédito Banco Estado"></label>
+          <label>Banco / Acreedor
+            <select name="id_tercero" required></select>
+          </label>
+          <label>Monto original <input type="number" step="0.01" name="monto_original" required></label>
+          <label>Saldo insoluto hoy (= monto original si es un crédito nuevo) <input type="number" step="0.01" name="saldo_insoluto_inicial" required></label>
+          <label>Tasa de interés mensual (ej: 0.012 = 1.2%) <input type="number" step="0.000001" name="tasa_interes_mensual" required></label>
+          <label>Cuotas restantes <input type="number" name="plazo_cuotas" required></label>
+          <label>Fecha primera cuota (desde hoy) <input type="date" name="fecha_primera_cuota" required></label>
+          <label>Tipo de amortización
+            <select name="tipo_amortizacion" id="credito-tipo-amortizacion">
+              <option value="FRANCES">Sistema francés (cuota fija, automático)</option>
+              <option value="MANUAL">Cuotas manuales</option>
+            </select>
+          </label>
+          <label>Cuenta Gasto Financiero (interés)
+            <select name="id_cuenta_gasto_financiero" class="plan-cuentas-select" required></select>
+          </label>
+          <label>Cuenta Pasivo (capital/deuda)
+            <select name="id_cuenta_pasivo" class="plan-cuentas-select" required></select>
+          </label>
+          <label>Centro de costo
+            <select name="id_centro_costo"><option value="">(sin asignar)</option></select>
+          </label>
+          <button type="button" id="btn-simular-amortizacion">Previsualizar tabla de amortización</button>
+          <button type="submit">Guardar crédito</button>
+          <span class="form-msg" id="msg-credito"></span>
+        </form>
+
+        <div id="panel-preview-amortizacion" style="display:none">
+          <h4>Previsualización de cuotas</h4>
+          <table class="data-table" id="tabla-preview-amortizacion">
+            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Cuota</th><th>Saldo después</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <h3>Créditos registrados</h3>
+        <table class="data-table" id="tabla-creditos">
+          <thead><tr><th>Descripción</th><th>Acreedor</th><th>Saldo original</th><th>Cuotas pendientes</th><th>Saldo pendiente</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+
+        <div class="panel" id="panel-cuotas-credito" style="display:none;">
+          <h4 id="cuotas-credito-titulo">Cuotas del crédito</h4>
+          <table class="data-table" id="tabla-cuotas-credito">
+            <thead><tr><th>#</th><th>Vencimiento</th><th>Capital</th><th>Interés</th><th>Cuota</th><th>Aplicado</th><th>Saldo pendiente</th><th>Estado</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <button type="button" id="cuotas-credito-cerrar">Cerrar</button>
+        </div>
+
+        <div class="panel" id="panel-aplicar-cuota" style="display:none;">
+          <h4>Aplicar pago de cuota</h4>
+          <p id="aplicar-cuota-doc-info"></p>
+          <div class="form-grid">
+            <label>Movimiento de Caja disponible (Egreso)
+              <select id="aplicar-cuota-movimiento"></select>
+            </label>
+            <label>Monto a aplicar
+              <input type="number" step="0.01" min="0.01" id="aplicar-cuota-monto">
+            </label>
+          </div>
+          <button type="button" id="aplicar-cuota-confirmar">Confirmar aplicación</button>
+          <button type="button" id="aplicar-cuota-cancelar">Cancelar</button>
+          <span class="form-msg" id="msg-aplicar-cuota"></span>
+        </div>
       </div>
     </section>
 

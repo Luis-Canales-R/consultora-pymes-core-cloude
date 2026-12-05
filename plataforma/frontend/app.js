@@ -97,6 +97,7 @@ function initNav() {
       if (btn.dataset.view === "caja") loadCaja();
       if (btn.dataset.view === "cobros-pagos") loadCobrosYPagos();
       if (btn.dataset.view === "flujo-caja") loadFlujoCaja();
+      if (btn.dataset.view === "compromisos-creditos") loadCompromisosYCreditos();
       if (btn.dataset.view === "catalogos") loadCatalogos();
       if (btn.dataset.view === "informes") loadInformes();
     });
@@ -199,7 +200,7 @@ function fillCuentaTesoreriaSelects() {
 }
 
 function fillPlanCuentasSelects() {
-  document.querySelectorAll("select#caja-cuenta-contable").forEach((sel) => {
+  document.querySelectorAll("select#caja-cuenta-contable, select.plan-cuentas-select").forEach((sel) => {
     const current = sel.value;
     const placeholder = sel.querySelector('option[value=""]');
     sel.innerHTML = "";
@@ -769,6 +770,306 @@ function initFlujoCaja() {
       FC_SUBVISTA_ACTUAL = btn.dataset.subvistaFc;
       loadFlujoCaja();
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Fase B -- Compromisos recurrentes + Créditos/Préstamos
+// ---------------------------------------------------------------------------
+
+function loadCompromisosYCreditos() {
+  loadCompromisos();
+  loadCreditos();
+}
+
+async function loadCompromisos() {
+  const compromisos = await apiGet("/compromisos-recurrentes");
+  const tbody = document.querySelector("#tabla-compromisos tbody");
+  tbody.innerHTML = "";
+  compromisos.forEach((c) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${c.descripcion}</td>
+      <td>${c.tercero || "—"}</td>
+      <td>${c.item || "—"}</td>
+      <td>${fmtMoney(c.monto_estimado)}</td>
+      <td>${c.periodicidad}</td>
+      <td>${fmtFecha(c.fecha_proxima_generacion)}</td>
+      <td>${c.fecha_termino ? fmtFecha(c.fecha_termino) : "Indefinido"}</td>
+      <td>${c.activo ? "Sí" : "No"}</td>
+      <td><button type="button" class="btn-link" data-accion="toggle-compromiso" data-id="${c.id_compromiso}" data-activo="${c.activo ? 1 : 0}">${c.activo ? "Desactivar" : "Activar"}</button></td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+async function loadCreditos() {
+  const creditos = await apiGet("/creditos");
+  const tbody = document.querySelector("#tabla-creditos tbody");
+  tbody.innerHTML = "";
+  creditos.forEach((c) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${c.descripcion}</td>
+      <td>${c.tercero || "—"}</td>
+      <td>${fmtMoney(c.monto_original)}</td>
+      <td>${c.cuotas_pendientes}</td>
+      <td>${fmtMoney(c.saldo_pendiente_total)}</td>
+      <td><button type="button" class="btn-link" data-accion="ver-cuotas" data-id="${c.id_credito}" data-desc="${c.descripcion}">Ver cuotas</button></td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+function fmtMontoInput(n) {
+  return Number(n || 0).toFixed(2);
+}
+
+function construirFilaAmortizacion(cuota, editable) {
+  if (editable) {
+    return `<tr>
+      <td>${cuota.numero_cuota}</td>
+      <td><input type="date" class="cuota-fecha" value="${cuota.fecha_vencimiento}"></td>
+      <td><input type="number" step="0.01" class="cuota-capital" value="${fmtMontoInput(cuota.monto_capital)}"></td>
+      <td><input type="number" step="0.01" class="cuota-interes" value="${fmtMontoInput(cuota.monto_interes)}"></td>
+      <td>—</td>
+      <td><input type="number" step="0.01" class="cuota-saldo" value="${fmtMontoInput(cuota.saldo_despues)}"></td>
+    </tr>`;
+  }
+  return `<tr>
+    <td>${cuota.numero_cuota}</td>
+    <td>${fmtFecha(cuota.fecha_vencimiento)}</td>
+    <td>${fmtMoney(cuota.monto_capital)}</td>
+    <td>${fmtMoney(cuota.monto_interes)}</td>
+    <td>${fmtMoney(Number(cuota.monto_capital) + Number(cuota.monto_interes))}</td>
+    <td>${fmtMoney(cuota.saldo_despues)}</td>
+  </tr>`;
+}
+
+let CONTEXTO_CUOTA_APLICAR = null; // { id_cuota, saldo }
+
+async function abrirPanelCuotasCredito(idCredito, descripcion) {
+  document.getElementById("cuotas-credito-titulo").textContent = `Cuotas de: ${descripcion}`;
+  const cuotas = await apiGet(`/creditos/${idCredito}/cuotas`);
+  const tbody = document.querySelector("#tabla-cuotas-credito tbody");
+  tbody.innerHTML = "";
+  cuotas.forEach((cu) => {
+    const tr = document.createElement("tr");
+    const puedeAplicar = Number(cu.saldo_pendiente) > 0;
+    tr.innerHTML = `
+      <td>${cu.numero_cuota}</td>
+      <td>${fmtFecha(cu.fecha_vencimiento)}</td>
+      <td>${fmtMoney(cu.monto_capital)}</td>
+      <td>${fmtMoney(cu.monto_interes)}</td>
+      <td>${fmtMoney(cu.monto_cuota)}</td>
+      <td>${fmtMoney(cu.monto_aplicado)}</td>
+      <td>${fmtMoney(cu.saldo_pendiente)}</td>
+      <td>${cu.estado_pago}</td>
+      <td>${puedeAplicar ? `<button type="button" class="btn-link" data-accion="aplicar-cuota" data-id="${cu.id_cuota}" data-saldo="${cu.saldo_pendiente}" data-doc="Cuota #${cu.numero_cuota}">Aplicar pago</button>` : ""}</td>`;
+    tbody.appendChild(tr);
+  });
+  document.getElementById("panel-cuotas-credito").style.display = "block";
+  document.getElementById("panel-aplicar-cuota").style.display = "none";
+}
+
+async function abrirPanelAplicarCuota(idCuota, saldo, docLabel) {
+  CONTEXTO_CUOTA_APLICAR = { id_cuota: Number(idCuota), saldo: Number(saldo) };
+  document.getElementById("aplicar-cuota-doc-info").textContent = `${docLabel} — Saldo pendiente: ${fmtMoney(saldo)}`;
+  const movimientos = await apiGet("/caja/aplicables?tipo_flujo=EGRESO");
+  const select = document.getElementById("aplicar-cuota-movimiento");
+  select.innerHTML = movimientos
+    .map((m) => {
+      const label = `#${m.id_movimiento} · ${fmtFecha(m.fecha_movimiento)} · ${m.tercero || "(sin tercero)"} · disponible ${fmtMoney(m.monto_disponible)}`;
+      return `<option value="${m.id_movimiento}" data-disponible="${m.monto_disponible}">${label}</option>`;
+    })
+    .join("");
+  if (movimientos.length === 0) {
+    showMsg("msg-aplicar-cuota", "No hay movimientos de Caja de tipo EGRESO con saldo disponible.", false);
+  }
+  const inputMonto = document.getElementById("aplicar-cuota-monto");
+  const actualizarMontoSugerido = () => {
+    const opt = select.selectedOptions[0];
+    const disponible = opt ? Number(opt.dataset.disponible) : 0;
+    inputMonto.value = Math.min(disponible, CONTEXTO_CUOTA_APLICAR.saldo).toFixed(2);
+  };
+  select.onchange = actualizarMontoSugerido;
+  actualizarMontoSugerido();
+  document.getElementById("panel-aplicar-cuota").style.display = "block";
+}
+
+function initCompromisosYCreditos() {
+  document.querySelectorAll(".subnav-btn[data-subvista-cc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".subnav-btn[data-subvista-cc]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.querySelectorAll(".subvista-cc").forEach((v) => (v.style.display = "none"));
+      document.getElementById(`subvista-cc-${btn.dataset.subvistaCc}`).style.display = "block";
+    });
+  });
+
+  // --- Compromisos recurrentes ---
+  document.getElementById("form-compromiso").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      descripcion: fd.get("descripcion"),
+      id_tercero: Number(fd.get("id_tercero")),
+      id_item: Number(fd.get("id_item")),
+      monto_estimado: Number(fd.get("monto_estimado")),
+      periodicidad: fd.get("periodicidad"),
+      dias_plazo_pago: Number(fd.get("dias_plazo_pago") || 0),
+      fecha_proxima_generacion: fd.get("fecha_proxima_generacion"),
+      fecha_termino: fd.get("fecha_termino") || null,
+      meses_anticipacion: Number(fd.get("meses_anticipacion") || 3),
+      id_centro_costo: fd.get("id_centro_costo") || null,
+    };
+    try {
+      await apiPost("/compromisos-recurrentes", payload);
+      showMsg("msg-compromiso", "Compromiso guardado.");
+      e.target.reset();
+      loadCompromisos();
+    } catch (err) {
+      showMsg("msg-compromiso", err.message, false);
+    }
+  });
+
+  document.querySelector("#tabla-compromisos tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-accion='toggle-compromiso']");
+    if (!btn) return;
+    const estaActivo = btn.dataset.activo === "1";
+    await apiPut(`/compromisos-recurrentes/${btn.dataset.id}`, { activo: estaActivo ? 0 : 1 });
+    loadCompromisos();
+  });
+
+  document.getElementById("btn-generar-compromisos").addEventListener("click", async () => {
+    try {
+      const resp = await apiPost("/compromisos-recurrentes/generar", {});
+      showMsg("msg-generar-compromisos", `Se generaron ${resp.total} documento(s) nuevo(s) de Compras y Gastos.`);
+      loadCompromisos();
+    } catch (err) {
+      showMsg("msg-generar-compromisos", err.message, false);
+    }
+  });
+
+  // --- Créditos / Préstamos ---
+  document.getElementById("btn-simular-amortizacion").addEventListener("click", async () => {
+    const form = document.getElementById("form-credito");
+    const fd = new FormData(form);
+    const tipo = fd.get("tipo_amortizacion");
+    const tbody = document.querySelector("#tabla-preview-amortizacion tbody");
+    document.getElementById("panel-preview-amortizacion").style.display = "block";
+    const plazo = Number(fd.get("plazo_cuotas")) || 0;
+    if (!plazo || !fd.get("fecha_primera_cuota")) {
+      return showMsg("msg-credito", "Completa cuotas restantes y fecha primera cuota antes de previsualizar.", false);
+    }
+    if (tipo === "FRANCES") {
+      try {
+        const resp = await apiPost("/creditos/simular-amortizacion", {
+          monto_original: Number(fd.get("saldo_insoluto_inicial")),
+          tasa_interes_mensual: Number(fd.get("tasa_interes_mensual")),
+          plazo_cuotas: plazo,
+          fecha_primera_cuota: fd.get("fecha_primera_cuota"),
+        });
+        tbody.innerHTML = resp.cuotas.map((c) => construirFilaAmortizacion(c, false)).join("");
+      } catch (err) {
+        showMsg("msg-credito", err.message, false);
+      }
+    } else {
+      let fecha = new Date(`${fd.get("fecha_primera_cuota")}T00:00:00`);
+      const filas = [];
+      for (let n = 1; n <= plazo; n++) {
+        filas.push(
+          construirFilaAmortizacion(
+            { numero_cuota: n, fecha_vencimiento: fecha.toISOString().slice(0, 10), monto_capital: 0, monto_interes: 0, saldo_despues: 0 },
+            true
+          )
+        );
+        fecha.setMonth(fecha.getMonth() + 1);
+      }
+      tbody.innerHTML = filas.join("");
+      showMsg("msg-credito", "Completa manualmente el capital, interés y saldo de cada cuota antes de guardar.");
+    }
+  });
+
+  document.getElementById("form-credito").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const tipo = fd.get("tipo_amortizacion");
+    const payload = {
+      descripcion: fd.get("descripcion"),
+      id_tercero: Number(fd.get("id_tercero")),
+      monto_original: Number(fd.get("monto_original")),
+      saldo_insoluto_inicial: Number(fd.get("saldo_insoluto_inicial")),
+      tasa_interes_mensual: Number(fd.get("tasa_interes_mensual")),
+      plazo_cuotas: Number(fd.get("plazo_cuotas")),
+      fecha_primera_cuota: fd.get("fecha_primera_cuota"),
+      tipo_amortizacion: tipo,
+      id_cuenta_gasto_financiero: Number(fd.get("id_cuenta_gasto_financiero")),
+      id_cuenta_pasivo: Number(fd.get("id_cuenta_pasivo")),
+      id_centro_costo: fd.get("id_centro_costo") || null,
+    };
+    if (tipo === "MANUAL") {
+      const filas = document.querySelectorAll("#tabla-preview-amortizacion tbody tr");
+      if (filas.length === 0) {
+        return showMsg("msg-credito", "Primero genera y completa las cuotas manuales (botón Previsualizar).", false);
+      }
+      payload.cuotas = Array.from(filas).map((tr, i) => ({
+        numero_cuota: i + 1,
+        fecha_vencimiento: tr.querySelector(".cuota-fecha").value,
+        monto_capital: Number(tr.querySelector(".cuota-capital").value),
+        monto_interes: Number(tr.querySelector(".cuota-interes").value),
+        saldo_despues: Number(tr.querySelector(".cuota-saldo").value),
+      }));
+    }
+    try {
+      await apiPost("/creditos", payload);
+      showMsg("msg-credito", "Crédito guardado.");
+      e.target.reset();
+      document.getElementById("panel-preview-amortizacion").style.display = "none";
+      loadCreditos();
+    } catch (err) {
+      showMsg("msg-credito", err.message, false);
+    }
+  });
+
+  document.querySelector("#tabla-creditos tbody").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-accion='ver-cuotas']");
+    if (!btn) return;
+    abrirPanelCuotasCredito(btn.dataset.id, btn.dataset.desc);
+  });
+
+  document.getElementById("cuotas-credito-cerrar").addEventListener("click", () => {
+    document.getElementById("panel-cuotas-credito").style.display = "none";
+  });
+
+  document.querySelector("#tabla-cuotas-credito tbody").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-accion='aplicar-cuota']");
+    if (!btn) return;
+    abrirPanelAplicarCuota(btn.dataset.id, btn.dataset.saldo, btn.dataset.doc);
+  });
+
+  document.getElementById("aplicar-cuota-cancelar").addEventListener("click", () => {
+    document.getElementById("panel-aplicar-cuota").style.display = "none";
+  });
+
+  document.getElementById("aplicar-cuota-confirmar").addEventListener("click", async () => {
+    const select = document.getElementById("aplicar-cuota-movimiento");
+    if (!CONTEXTO_CUOTA_APLICAR || !select.value) {
+      return showMsg("msg-aplicar-cuota", "Selecciona un movimiento de Caja.", false);
+    }
+    const payload = {
+      id_movimiento: Number(select.value),
+      tipo_documento: "CUOTA_CREDITO",
+      id_cuota_credito: CONTEXTO_CUOTA_APLICAR.id_cuota,
+      monto_aplicado: Number(document.getElementById("aplicar-cuota-monto").value),
+    };
+    try {
+      await apiPost("/aplicaciones-pago", payload);
+      showMsg("msg-aplicar-cuota", "Pago aplicado.");
+      document.getElementById("panel-aplicar-cuota").style.display = "none";
+      loadCreditos();
+      loadCaja();
+    } catch (err) {
+      showMsg("msg-aplicar-cuota", err.message, false);
+    }
   });
 }
 
@@ -1486,6 +1787,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initFormCaja();
   initCobrosYPagos();
   initFlujoCaja();
+  initCompromisosYCreditos();
   initFormTercero();
   initFormProducto();
   initFormCentro();
