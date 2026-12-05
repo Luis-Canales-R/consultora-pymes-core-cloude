@@ -1060,20 +1060,28 @@ function initCompromisosYCreditos() {
     }
   });
 
-  document.querySelector("#tabla-creditos tbody").addEventListener("click", (e) => {
+  document.querySelector("#tabla-creditos tbody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-accion='ver-cuotas']");
     if (!btn) return;
-    abrirPanelCuotasCredito(btn.dataset.id, btn.dataset.desc);
+    try {
+      await abrirPanelCuotasCredito(btn.dataset.id, btn.dataset.desc);
+    } catch (err) {
+      showMsg("msg-credito", `No se pudo abrir el detalle de cuotas: ${err.message}`, false);
+    }
   });
 
   document.getElementById("cuotas-credito-cerrar").addEventListener("click", () => {
     document.getElementById("panel-cuotas-credito").style.display = "none";
   });
 
-  document.querySelector("#tabla-cuotas-credito tbody").addEventListener("click", (e) => {
+  document.querySelector("#tabla-cuotas-credito tbody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-accion='aplicar-cuota']");
     if (!btn) return;
-    abrirPanelAplicarCuota(btn.dataset.id, btn.dataset.saldo, btn.dataset.doc);
+    try {
+      await abrirPanelAplicarCuota(btn.dataset.id, btn.dataset.saldo, btn.dataset.doc);
+    } catch (err) {
+      showMsg("msg-credito", `No se pudo abrir el panel de pago: ${err.message}`, false);
+    }
   });
 
   document.getElementById("aplicar-cuota-cancelar").addEventListener("click", () => {
