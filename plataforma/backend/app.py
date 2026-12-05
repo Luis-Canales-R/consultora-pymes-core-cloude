@@ -2500,6 +2500,159 @@ def editar_compromiso_recurrente(id_compromiso):
     return jsonify({"ok": True})
 
 
+_COLUMNAS_PLANTILLA_COMPROMISOS = [
+    ("Descripción", "descripcion", None),
+    ("Proveedor/Acreedor", "proveedor", None),
+    ("Ítem/Servicio", "item", None),
+    ("Monto Estimado", "monto_estimado", excel_export.FORMATO_MONEDA),
+    ("Periodicidad", "periodicidad", None),
+    ("Días Plazo Pago", "dias_plazo_pago", "#,##0"),
+    ("Próxima Fecha a Generar", "fecha_proxima_generacion", None),
+    ("Fecha Término", "fecha_termino", None),
+    ("Meses Anticipación", "meses_anticipacion", "#,##0"),
+    ("Centro de Costo", "centro_costo", None),
+]
+_EJEMPLO_COMPROMISOS = {
+    "descripcion": "BORRAR ESTA FILA - EJEMPLO",
+    "proveedor": "(debe existir en Terceros)",
+    "item": "(debe existir en Productos y Servicios)",
+    "monto_estimado": 500000,
+    "periodicidad": "MENSUAL",
+    "dias_plazo_pago": 0,
+    "fecha_proxima_generacion": "2027-01-01",
+    "fecha_termino": "(opcional, vacío = indefinido)",
+    "meses_anticipacion": 3,
+    "centro_costo": "(opcional)",
+}
+_INSTRUCTIVO_COMPROMISOS = {
+    "titulo": "Instructivo de carga masiva — Compromisos Recurrentes",
+    "secciones": [
+        ("Antes de empezar", [
+            "Esta plantilla carga plantillas de compromiso recurrente (arriendos, servicios, "
+            "sueldos), NO documentos de Compra ya emitidos. Cada compromiso cargado queda "
+            "'Activo' y recién genera su primer documento de Compra/Gasto cuando se aprieta "
+            "'Generar documentos pendientes' en la pantalla.",
+            "La carga es TODO O NADA: si una sola fila tiene un error, no se carga ningún "
+            "compromiso del archivo.",
+            "Borra la fila de ejemplo antes de cargar.",
+        ]),
+        ("Requisitos por columna", [
+            "Descripción: obligatoria (texto libre, solo identifica el compromiso en pantalla).",
+            "Proveedor/Acreedor: obligatorio. Debe coincidir EXACTAMENTE con la Razón Social de "
+            "un tercero ya cargado.",
+            "Ítem/Servicio: obligatorio. Debe coincidir EXACTAMENTE con el Nombre de un ítem ya "
+            "cargado en Productos y Servicios — ese ítem es el que decide si el compromiso cae "
+            "en Costos o en Gastos dentro del Flujo de Caja.",
+            "Monto Estimado: obligatorio, mayor a cero.",
+            "Periodicidad: obligatoria. Valores válidos: MENSUAL, BIMESTRAL, TRIMESTRAL, "
+            "SEMESTRAL, ANUAL.",
+            "Días Plazo Pago: opcional (si se deja vacío, 0 — vence el mismo día de la emisión).",
+            "Próxima Fecha a Generar: obligatoria, formato AAAA-MM-DD — la fecha de emisión del "
+            "primer documento que se generará.",
+            "Fecha Término: opcional, formato AAAA-MM-DD. Vacío = contrato indefinido.",
+            "Meses Anticipación: opcional (si se deja vacío, 3) — cuántos meses hacia adelante "
+            "se mantienen generados los documentos pendientes.",
+            "Centro de Costo: opcional. Si se informa, debe coincidir con uno ya cargado.",
+        ]),
+    ],
+}
+
+
+@app.route("/api/compromisos-recurrentes/plantilla-carga", methods=["GET"])
+def plantilla_compromisos_recurrentes():
+    contenido = carga_masiva.generar_plantilla(
+        "Compromisos", _COLUMNAS_PLANTILLA_COMPROMISOS, _EJEMPLO_COMPROMISOS, _INSTRUCTIVO_COMPROMISOS
+    )
+    return send_file(
+        contenido, as_attachment=True,
+        download_name="plantilla_compromisos_recurrentes.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def _fila_a_datos_compromiso(valores):
+    return {
+        "descripcion": carga_masiva.valor_texto(valores, "Descripción"),
+        "proveedor": carga_masiva.valor_texto(valores, "Proveedor/Acreedor"),
+        "item": carga_masiva.valor_texto(valores, "Ítem/Servicio"),
+        "monto_estimado": carga_masiva.valor_numero(valores, "Monto Estimado"),
+        "periodicidad": (carga_masiva.valor_texto(valores, "Periodicidad") or "").upper(),
+        "dias_plazo_pago": carga_masiva.valor_numero(valores, "Días Plazo Pago") or 0,
+        "fecha_proxima_generacion": carga_masiva.valor_texto(valores, "Próxima Fecha a Generar"),
+        "fecha_termino": carga_masiva.valor_texto(valores, "Fecha Término"),
+        "meses_anticipacion": carga_masiva.valor_numero(valores, "Meses Anticipación") or 3,
+        "centro_costo": carga_masiva.valor_texto(valores, "Centro de Costo"),
+    }
+
+
+def _validar_fila_compromiso(conn, datos, vistos):
+    if datos["periodicidad"] not in _MESES_POR_PERIODICIDAD:
+        return f"Periodicidad '{datos['periodicidad']}' inválida (debe ser una de: {', '.join(_MESES_POR_PERIODICIDAD)})"
+    if datos["monto_estimado"] is None or datos["monto_estimado"] <= 0:
+        return "Monto Estimado debe ser un número mayor a cero"
+    try:
+        date.fromisoformat(str(datos["fecha_proxima_generacion"])[:10])
+    except ValueError:
+        return f"Próxima Fecha a Generar '{datos['fecha_proxima_generacion']}' no es una fecha válida (formato AAAA-MM-DD)"
+    if datos.get("fecha_termino"):
+        try:
+            date.fromisoformat(str(datos["fecha_termino"])[:10])
+        except ValueError:
+            return f"Fecha Término '{datos['fecha_termino']}' no es una fecha válida (formato AAAA-MM-DD)"
+
+    tercero = db.fetch_one_dict(conn, "SELECT id_tercero FROM tbl_terceros WHERE razon_social = ?", (datos["proveedor"],))
+    if not tercero:
+        return f"Proveedor/Acreedor '{datos['proveedor']}' no está registrado en Terceros"
+    datos["_id_tercero"] = tercero["id_tercero"]
+
+    item = db.fetch_one_dict(conn, "SELECT id_item FROM tbl_productos_servicios WHERE nombre = ?", (datos["item"],))
+    if not item:
+        return f"Ítem/Servicio '{datos['item']}' no está registrado en Productos y Servicios"
+    datos["_id_item"] = item["id_item"]
+
+    datos["_id_centro_costo"] = None
+    if datos.get("centro_costo"):
+        cc = db.fetch_one_dict(conn, "SELECT id_centro_costo FROM tbl_centros_costo WHERE nombre_cc = ?", (datos["centro_costo"],))
+        if not cc:
+            return f"Centro de Costo '{datos['centro_costo']}' no existe"
+        datos["_id_centro_costo"] = cc["id_centro_costo"]
+    return None
+
+
+@app.route("/api/compromisos-recurrentes/carga-masiva", methods=["POST"])
+def carga_masiva_compromisos_recurrentes():
+    err = _requiere_mssql()
+    if err:
+        return err
+    archivo = request.files.get("archivo")
+    if not archivo:
+        return error("Debes adjuntar un archivo .xlsx")
+
+    def registrar_fn(conn, datos):
+        conn.execute(
+            """INSERT INTO tbl_compromisos_recurrentes
+               (descripcion, id_tercero, id_item, monto_estimado, periodicidad, dias_plazo_pago,
+                fecha_proxima_generacion, fecha_termino, meses_anticipacion, id_centro_costo)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                datos["descripcion"], datos["_id_tercero"], datos["_id_item"], float(datos["monto_estimado"]),
+                datos["periodicidad"], int(datos["dias_plazo_pago"]), datos["fecha_proxima_generacion"],
+                datos.get("fecha_termino"), int(datos["meses_anticipacion"]), datos["_id_centro_costo"],
+            ),
+        )
+
+    conn = db.get_conn()
+    try:
+        reporte = carga_masiva.procesar_carga(
+            archivo, _COLUMNAS_PLANTILLA_COMPROMISOS,
+            ["descripcion", "proveedor", "item", "monto_estimado", "periodicidad", "fecha_proxima_generacion"],
+            _fila_a_datos_compromiso, registrar_fn, conn, validar_fn=_validar_fila_compromiso,
+        )
+    finally:
+        conn.close()
+    return jsonify(reporte)
+
+
 @app.route("/api/compromisos-recurrentes/generar", methods=["POST"])
 def generar_compromisos_recurrentes():
     """Genera (si falta) los próximos documentos de Compra/Gasto pendientes
