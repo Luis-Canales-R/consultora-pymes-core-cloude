@@ -552,10 +552,17 @@
           <label class="checkbox" id="campo-honorario-clearing" style="display:none">
             <input type="checkbox" name="es_honorario_clearing"> Subcontrato — el pago real cancela la deuda estimada en "Honorarios Profesionales por Pagar" (cuenta 2125)
           </label>
+          <label>Cuenta de Ingreso (al vender este ítem, opcional)
+            <select name="id_cuenta_ingreso" class="plan-cuentas-select"><option value="">(usar cuenta por defecto)</option></select>
+          </label>
+          <label>Cuenta de Costo/Gasto (al comprar este ítem, opcional)
+            <select name="id_cuenta_costo_gasto" class="plan-cuentas-select"><option value="">(usar cuenta por defecto)</option></select>
+          </label>
           <button type="submit">Agregar producto</button>
           <span class="form-msg" id="msg-producto"></span>
         </form>
         <p class="hint">Desmarcar "Afecto a IVA" para productos/servicios exentos (ej. algunos servicios de salud). La factura de exportación y otros tipos de documento aún no están modelados. Al elegir "Servicio" se marca por defecto "Subcontrato": esto indica que el servicio lo presta un tercero externo y que, al venderlo, ya se contabiliza una deuda estimada en la cuenta 2125 "Honorarios Profesionales por Pagar" — así cuando registres la Compra real al subcontratista, se cancela esa deuda en vez de duplicar el gasto (ver Fase 6 / Hallazgo #21 del plan). Desmárcala si el servicio lo presta personal interno de la empresa.</p>
+        <p class="hint">"Cuenta de Ingreso" y "Cuenta de Costo/Gasto" son opcionales: si las dejas en "(usar cuenta por defecto)", las ventas/compras de este ítem se clasifican en una cuenta genérica ("Otros Ingresos Operacionales" / "Gastos Operacionales Generales"). Asígnalas para clasificar este ítem en su cuenta real del Plan de Cuentas (ej. "Arriendos de Inmuebles / Sucursales" para un ítem de arriendo).</p>
         <div class="tabla-toolbar">
           <input type="search" class="buscar-tabla" id="buscar-productos" placeholder="Buscar por SKU, nombre...">
           <div class="acciones-masivas" data-modulo="productos">

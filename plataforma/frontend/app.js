@@ -1435,6 +1435,8 @@ function initFormProducto() {
       form.aplica_iva.checked = !(p.aplica_iva === false || p.aplica_iva === 0);
       actualizarVisibilidadHonorario();
       form.es_honorario_clearing.checked = !!p.id_cuenta_clearing_compra;
+      form.id_cuenta_ingreso.value = p.id_cuenta_ingreso || "";
+      form.id_cuenta_costo_gasto.value = p.id_cuenta_costo_gasto || "";
       entrarModoEdicion(form, id, boton);
       form.scrollIntoView({ behavior: "smooth", block: "center" });
     } else if (btn.dataset.accion === "desactivar") {
