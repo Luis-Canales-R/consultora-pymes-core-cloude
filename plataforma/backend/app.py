@@ -2049,7 +2049,11 @@ def _ejecutar_movimiento_caja_mssql(conn, fecha, tipo_flujo, monto, glosa,
     patrón). A diferencia de Ventas/Compras, un movimiento de Caja es
     siempre independiente (no hay folio ni encadenado de asiento entre
     filas), así que no hace falta devolver/recibir estado entre llamadas.
-    Devuelve el id_movimiento generado."""
+    Devuelve una tupla (id_movimiento, id_asiento): id_asiento es el
+    asiento contable generado por el SP (antes se descartaba) -- se
+    persiste en tbl_movimientos_caja.id_asiento para poder ubicarlo
+    después de forma confiable (ver sql/fix_movimientos_caja_id_asiento.sql
+    y Hallazgo #36: corrección del asiento de pago de cuota de crédito)."""
     cur = conn.execute(
         """EXEC dbo.sp_procesar_movimiento_caja_externo
                @fecha_movimiento = ?, @tipo_flujo = ?, @monto_absoluto = ?,
@@ -2061,7 +2065,15 @@ def _ejecutar_movimiento_caja_mssql(conn, fecha, tipo_flujo, monto, glosa,
         ),
     )
     fila = cur.fetchone()
-    return fila[0] if fila else None
+    if not fila:
+        return None, None
+    id_movimiento, id_asiento = fila[0], fila[1]
+    if id_movimiento is not None and id_asiento is not None:
+        conn.execute(
+            "UPDATE tbl_movimientos_caja SET id_asiento = ? WHERE id_movimiento = ?",
+            (id_asiento, id_movimiento),
+        )
+    return id_movimiento, id_asiento
 
 
 @app.route("/api/caja", methods=["POST"])
@@ -2091,7 +2103,7 @@ def crear_movimiento_caja():
                     raise ValueError("Tercero no encontrado.")
                 nombre_tercero = tercero["razon_social"]
 
-            id_movimiento = _ejecutar_movimiento_caja_mssql(
+            id_movimiento, _id_asiento = _ejecutar_movimiento_caja_mssql(
                 conn, payload["fecha_movimiento"], payload["tipo_flujo"], payload["monto_absoluto"],
                 payload["glosa_movimiento"], payload["codigo_cuenta_origen"],
                 payload.get("codigo_cuenta_destino"), nombre_tercero, payload.get("id_centro_costo"),
@@ -2259,6 +2271,32 @@ def listar_aplicaciones_pago():
     return jsonify(rows)
 
 
+def _corregir_asiento_pago_cuota_credito(conn, id_movimiento, id_cuota_credito, monto_aplicado):
+    """Llama a sp_corregir_asiento_pago_cuota_credito (ver Hallazgo #36 del
+    plan) justo después de registrar una aplicación de pago de tipo
+    CUOTA_CREDITO. Reemplaza la línea genérica (2111/6215) que
+    sp_procesar_movimiento_caja_externo le puso al asiento del movimiento
+    de Caja por las líneas correctas del crédito (Pasivo/Gasto Financiero/
+    Seguro/Comisión) -- SIEMPRE que reconcilie exactamente; si no, no toca
+    nada y devuelve el motivo para mostrarlo como advertencia.
+
+    Devuelve (corregido: bool, motivo: str|None). No lanza excepción por un
+    "no corregido" (es un resultado válido, no un error) -- solo propaga
+    excepciones reales de la base de datos."""
+    cur = conn.execute(
+        """DECLARE @ok BIT, @motivo VARCHAR(400);
+           EXEC dbo.sp_corregir_asiento_pago_cuota_credito
+               @id_movimiento = ?, @id_cuota_credito = ?, @monto_aplicado = ?,
+               @corregido_out = @ok OUTPUT, @motivo_out = @motivo OUTPUT;
+           SELECT @ok AS corregido, @motivo AS motivo;""",
+        (id_movimiento, id_cuota_credito, float(monto_aplicado)),
+    )
+    fila = cur.fetchone()
+    if not fila:
+        return False, "No se pudo verificar la corrección del asiento contable."
+    return bool(fila[0]), fila[1]
+
+
 @app.route("/api/aplicaciones-pago", methods=["POST"])
 def crear_aplicacion_pago():
     """Aplica un movimiento de Caja real contra una venta o compra
@@ -2346,6 +2384,22 @@ def crear_aplicacion_pago():
             ),
         )
         id_aplicacion = cur.fetchone()[0]
+
+        advertencia_contable = None
+        if tipo_documento == "CUOTA_CREDITO":
+            # Hallazgo #36: el asiento que generó el Egreso de Caja debitó
+            # genéricamente 2111/6215 -- se corrige aquí para que quede
+            # contra las cuentas propias del crédito (Pasivo/Gasto
+            # Financiero/Seguro/Comisión). Si no reconcilia exactamente
+            # (pago parcial, movimiento compartido, etc.) no se toca nada
+            # y se avisa para revisión manual, pero la aplicación del pago
+            # igual queda registrada.
+            corregido, motivo = _corregir_asiento_pago_cuota_credito(
+                conn, payload["id_movimiento"], id_cuota_credito, monto_aplicado
+            )
+            if not corregido:
+                advertencia_contable = motivo
+
         conn.commit()
     except Exception as exc:
         try:
@@ -2355,7 +2409,10 @@ def crear_aplicacion_pago():
         conn.close()
         return error(f"No se pudo aplicar el pago: {exc}")
     conn.close()
-    return jsonify({"id_aplicacion": id_aplicacion}), 201
+    respuesta = {"id_aplicacion": id_aplicacion}
+    if advertencia_contable:
+        respuesta["advertencia_contable"] = advertencia_contable
+    return jsonify(respuesta), 201
 
 
 @app.route("/api/aplicaciones-pago/<int:id_aplicacion>/desactivar", methods=["POST"])
@@ -3781,6 +3838,10 @@ def _validar_fila_caja(conn, datos, vistos):
 
 def _registrar_fila_caja(conn, datos):
     if db.DB_ENGINE == "mssql":
+        # El id_movimiento/id_asiento no se necesitan en la carga masiva
+        # (no hay id_cuenta_contable que aplicar línea a línea aquí), pero
+        # _ejecutar_movimiento_caja_mssql ya deja id_asiento persistido en
+        # tbl_movimientos_caja por su cuenta.
         _ejecutar_movimiento_caja_mssql(
             conn, datos["fecha_movimiento"], datos["tipo_flujo"], datos["monto_absoluto"],
             datos["glosa_movimiento"], datos["codigo_cuenta_origen"], datos.get("codigo_cuenta_destino"),

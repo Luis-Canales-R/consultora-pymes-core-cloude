@@ -1100,8 +1100,12 @@ function initCompromisosYCreditos() {
       monto_aplicado: Number(document.getElementById("aplicar-cuota-monto").value),
     };
     try {
-      await apiPost("/aplicaciones-pago", payload);
-      showMsg("msg-aplicar-cuota", "Pago aplicado.");
+      const resp = await apiPost("/aplicaciones-pago", payload);
+      if (resp.advertencia_contable) {
+        showMsg("msg-aplicar-cuota", `Pago aplicado, pero el asiento contable no se pudo autocorregir: ${resp.advertencia_contable}`, false);
+      } else {
+        showMsg("msg-aplicar-cuota", "Pago aplicado (asiento contable corregido: capital/interés/seguro/comisión del crédito).");
+      }
       document.getElementById("panel-aplicar-cuota").style.display = "none";
       loadCreditos();
       loadCaja();
