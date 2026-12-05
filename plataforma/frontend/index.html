@@ -501,6 +501,7 @@
           <h3>Productos / Servicios</h3>
           <a class="btn-export" href="/api/productos/export" download>⬇ Descargar Excel</a>
         </div>
+        <p class="hint">Guía rápida para Compromisos Recurrentes (sueldos/honorarios): la clasificación Costos vs. Gastos la decide la cuenta contable del ítem, no el nombre del ítem. Crea un ítem distinto por cada caso: <strong>"Sueldos Planta/Producción"</strong> → mapeado a una cuenta de tipo COSTO (ej. Mano de Obra Directa / CIF); <strong>"Sueldos Administración"</strong> → mapeado a una cuenta de tipo GASTO (Administración); <strong>"Honorarios"</strong> → crea uno por cada caso real (ej. "Honorarios Contador" a Gastos Administración, "Honorarios Supervisión Obra" a Costos) — si el honorario es esporádico/variable, no lo registres como Compromiso Recurrente, solo como Compra/Gasto puntual cuando ocurra.</p>
         <form id="form-producto" class="form-grid">
           <label>SKU <input name="sku_codigo" placeholder="(se genera automático)"></label>
           <label>Nombre <input name="nombre" required></label>
