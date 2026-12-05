@@ -777,7 +777,12 @@ function initFlujoCaja() {
 // Fase B -- Compromisos recurrentes + Créditos/Préstamos
 // ---------------------------------------------------------------------------
 
-function loadCompromisosYCreditos() {
+async function loadCompromisosYCreditos() {
+  // Las otras vistas llaman refreshAllSelects() al cargarse -- esta vista
+  // nueva se había quedado sin esa llamada, por eso Proveedor/Acreedor,
+  // Ítem/Servicio y Centro de Costo aparecían vacíos si el usuario entraba
+  // directo a esta pantalla sin pasar antes por Ventas/Compras/Caja.
+  await refreshAllSelects();
   loadCompromisos();
   loadCreditos();
 }
