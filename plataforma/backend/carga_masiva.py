@@ -90,6 +90,16 @@ def generar_plantilla(nombre_hoja, columnas, fila_ejemplo=None, instructivo=None
         excel_export.agregar_hoja_instructivo(wb, instructivo["titulo"], instructivo["secciones"])
     filas = [fila_ejemplo] if fila_ejemplo else []
     excel_export.agregar_hoja_tabla(wb, nombre_hoja, columnas, filas)
+    # Sin esto, el archivo queda guardado con "Instructivo" como hoja activa
+    # (la primera creada) -- openpyxl no la cambia sola. leer_filas() lee
+    # wb.active, así que si alguien reabre este archivo y lo guarda sin
+    # haber hecho clic antes en la hoja de datos (ej. un script que lo
+    # genera/edita de forma automática, no una persona editando a mano en
+    # Excel), la carga masiva terminaría leyendo la hoja de instrucciones
+    # en vez de los datos. Se fija explícitamente la hoja de datos como
+    # activa para que esto nunca dependa de ese detalle.
+    if instructivo:
+        wb.active = wb.sheetnames.index(nombre_hoja[:31])
     return excel_export.a_bytes(wb)
 
 
