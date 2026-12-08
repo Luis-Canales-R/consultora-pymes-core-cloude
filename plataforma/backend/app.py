@@ -3707,6 +3707,23 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
             anio_mes_p = f"{p[0]}-{p[1]:02d}"
             venta_proy = overrides.get(anio_mes_p, venta_promedio_fija)
             costo_var_proy = venta_proy * pct
+            # Fila informativa de la venta proyectada misma (2026-12-08,
+            # a pedido del usuario): se muestra junto al costo variable
+            # proyectado, puramente de referencia -- NO se suma a Ingresos
+            # ni a Liquidez (ver _serializar_cascada, que solo integra
+            # INGRESOS/COSTOS/GASTOS/OTROS_FINANCIAMIENTO/SIN_CLASIFICAR/IVA
+            # a Margen Bruto y Liquidez). Mantener esa asimetría a
+            # propósito: sumar también la venta proyectada inflaría la
+            # Liquidez futura con un ingreso que todavía no es un
+            # documento real -- ver Hallazgo #38. Ver Hallazgo #41.1.
+            if venta_proy:
+                acc.sumar(
+                    "VENTAS_PROYECTADAS",
+                    "venta_proyectada",
+                    "Venta proyectada (estimado -- no afecta Liquidez)",
+                    p,
+                    venta_proy,
+                )
             if costo_var_proy:
                 acc.sumar(
                     "COSTOS_VARIABLES_PROYECTADOS",
@@ -3735,6 +3752,10 @@ def _secciones_orden(modo):
     # mensual (ver _construir_cascada_flujo_caja). Se mantiene fuera de
     # la lista en diario/anual para no mostrar una sección vacía.
     if modo == "mensual":
+        secciones.append((
+            "VENTAS_PROYECTADAS",
+            "Venta proyectada (estimado -- informativo, no afecta Liquidez)",
+        ))
         secciones.append((
             "COSTOS_VARIABLES_PROYECTADOS",
             "Costos variables proyectados (estimado -- informativo, no afecta Liquidez)",
