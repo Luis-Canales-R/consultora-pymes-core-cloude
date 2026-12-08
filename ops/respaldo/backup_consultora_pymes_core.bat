@@ -26,7 +26,13 @@ if not exist "%CARPETA_RESPALDO%" mkdir "%CARPETA_RESPALDO%"
 
 echo [%date% %time%] Iniciando respaldo... > "%ARCHIVO_LOG%"
 
-sqlcmd -S "%SERVIDOR%" -E -i "%CARPETA_SCRIPT%backup_consultora_pymes_core.sql" >> "%ARCHIVO_LOG%" 2>&1
+REM -C = confiar en el certificado del servidor (autofirmado). Necesario
+REM desde que sqlcmd usa el driver ODBC 18, que por defecto exige cifrado
+REM con un certificado validado por una entidad de confianza -- SQL Server
+REM Express usa un certificado autofirmado, asi que sin -C la conexion
+REM falla con "SSL Provider: La cadena de certificacion fue emitida por una
+REM entidad en la que no se confia."
+sqlcmd -S "%SERVIDOR%" -E -C -i "%CARPETA_SCRIPT%backup_consultora_pymes_core.sql" >> "%ARCHIVO_LOG%" 2>&1
 
 if %ERRORLEVEL% NEQ 0 (
     echo [%date% %time%] ERROR: el respaldo fallo. Ver log arriba. >> "%ARCHIVO_LOG%"
