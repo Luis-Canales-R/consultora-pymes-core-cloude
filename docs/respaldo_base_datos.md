@@ -32,17 +32,22 @@ ALTER DATABASE consultora_pymes_core SET RECOVERY SIMPLE;
 
 (Si en el futuro se necesita recuperación "a un segundo exacto" — por ejemplo con un cliente real y mayor volumen — ahí se evalúa volver a FULL + respaldos de log programados aparte. No es necesario hoy.)
 
-## Paso 2 — Crear la carpeta de respaldo
+## Paso 2 — Carpeta de respaldo (ya dentro de OneDrive, para quedar en la nube)
 
-Crea la carpeta `C:\RespaldosSQL\consultora_pymes_core\` en el mismo computador (el `.bat` la crea sola si no existe, pero puedes crearla tú antes para confirmar permisos). Esto es un respaldo **local** (mismo equipo, disco distinto en la práctica si tienes más de un disco) — protege contra un error humano, una corrupción del archivo de datos, o un mal paso al correr un script. **No protege** contra robo/incendio/falla total del equipo — si más adelante quieres esa capa extra, la carpeta de respaldo se puede sincronizar con OneDrive/Google Drive sin cambiar nada de este script (solo apuntar `CARPETA_RESPALDO` a esa carpeta sincronizada).
+**(2026-12-08)** Se confirmó que el usuario tiene una suscripción de OneDrive de 100 GB activa (renovación $1.990/mes, próximo cargo 8/1/2027), con la carpeta local de OneDrive en `C:\proyecto luis\OneDrive\`. Por eso el destino del respaldo se apunta **directo dentro de esa carpeta** (`C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\`), para que cada `.bak` quede sincronizado a la nube automáticamente, sin ningún paso manual adicional — OneDrive lo sube solo apenas el archivo se termina de escribir.
+
+El `.bat` crea la carpeta sola si no existe, pero puedes crearla tú antes para confirmar permisos.
+
+**Nota sobre la sincronización**: un respaldo completo puede ser de varios MB/GB. OneDrive lo sube en segundo plano apenas se crea — no es instantáneo, pero tampoco bloquea nada. Para confirmar que de verdad subió (no solo que quedó en el disco local), puedes verificar el ícono de estado en el Explorador de Windows junto al archivo: una nube verde con palomita significa que ya está sincronizado en la nube; una nube con flechas significa que todavía está subiendo.
 
 ## Paso 3 — Probar el respaldo manualmente primero
 
 Antes de programarlo, corre el `.bat` una vez a mano (doble clic, o desde `cmd`) y confirma:
-1. Que aparece un archivo `.bak` en `C:\RespaldosSQL\consultora_pymes_core\`.
+1. Que aparece un archivo `.bak` en `C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\`.
 2. Que el log (`log_respaldo_AAAAMMDD.txt`, misma carpeta) no muestra errores.
+3. Que el ícono de sincronización de OneDrive sobre ese archivo termina en la nube verde (subido), no se queda solo en el disco local.
 
-Si tu instancia/carpeta son distintas a las que confirmamos (`LAPTOP-GVU4J36R\SQLEXPRESS`, `C:\RespaldosSQL\consultora_pymes_core\`), ajusta esos 2 valores al principio del `.bat` (y la ruta `@carpeta_respaldo` dentro del `.sql`, deben coincidir).
+Si tu instancia/carpeta son distintas a las que confirmamos (`LAPTOP-GVU4J36R\SQLEXPRESS`, `C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\`), ajusta esos 2 valores al principio del `.bat` (y la ruta `@carpeta_respaldo` dentro del `.sql`, deben coincidir).
 
 ## Paso 4 — Programar la tarea en Windows
 
@@ -60,14 +65,14 @@ Si tu instancia/carpeta son distintas a las que confirmamos (`LAPTOP-GVU4J36R\SQ
 
 ```sql
 -- 1. Verificar qué contiene el archivo antes de restaurar (opcional pero recomendado)
-RESTORE HEADERONLY FROM DISK = 'C:\RespaldosSQL\consultora_pymes_core\consultora_pymes_core_20261205_130000.bak';
+RESTORE HEADERONLY FROM DISK = 'C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\consultora_pymes_core_20261205_130000.bak';
 
 -- 2. Restaurar (esto SOBRESCRIBE la base de datos actual -- usar con cuidado)
 USE master;
 ALTER DATABASE consultora_pymes_core SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 
 RESTORE DATABASE consultora_pymes_core
-FROM DISK = 'C:\RespaldosSQL\consultora_pymes_core\consultora_pymes_core_20261205_130000.bak'
+FROM DISK = 'C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\consultora_pymes_core_20261205_130000.bak'
 WITH REPLACE;
 
 ALTER DATABASE consultora_pymes_core SET MULTI_USER;
@@ -80,5 +85,6 @@ Reemplaza el nombre del archivo `.bak` por el respaldo que quieras restaurar.
 - ✅ Respaldo completo diario automático, con verificación de integridad del archivo generado.
 - ✅ Limpieza automática de respaldos de más de 30 días (no llena el disco).
 - ✅ Instrucciones de restauración probadas.
-- ❌ No cubre pérdida física del equipo (robo, incendio, falla de disco) — para eso, sincronizar la carpeta de respaldo con una nube (ver Paso 2).
+- ✅ **(2026-12-08) Respaldo sincronizado automáticamente a la nube (OneDrive, 100 GB)** — sí cubre pérdida física del equipo (robo, incendio, falla de disco): el `.bak` queda también en los servidores de Microsoft, no solo en el notebook.
 - ❌ No cubre recuperación "al segundo exacto" (solo al momento del último respaldo diario) — aceptable en esta etapa; se puede mejorar con respaldos de log si el volumen de datos reales lo justifica más adelante.
+- ❌ No cubre que OneDrive mismo falle en sincronizar silenciosamente (ej. se desconecta la cuenta y nadie lo nota) — conviene revisar de vez en cuando que el ícono de sincronización esté al día (ver Paso 2).

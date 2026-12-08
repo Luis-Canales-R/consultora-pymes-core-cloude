@@ -10,12 +10,14 @@ REM
 REM AJUSTAR si es necesario:
 REM   - SERVIDOR: instancia de SQL Server (confirmada: LAPTOP-GVU4J36R\SQLEXPRESS)
 REM   - CARPETA_RESPALDO: debe coincidir EXACTO con @carpeta_respaldo del .sql
+REM     (2026-12-08: carpeta de OneDrive del usuario, suscripcion 100 GB activa,
+REM     para que el respaldo quede sincronizado en la nube automaticamente)
 REM   - DIAS_RETENCION: cuantos dias de respaldos se conservan
 REM ======================================================================
 setlocal
 
 set SERVIDOR=LAPTOP-GVU4J36R\SQLEXPRESS
-set CARPETA_RESPALDO=C:\RespaldosSQL\consultora_pymes_core
+set CARPETA_RESPALDO=C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core
 set DIAS_RETENCION=30
 set CARPETA_SCRIPT=%~dp0
 set ARCHIVO_LOG=%CARPETA_RESPALDO%\log_respaldo_%date:~-4,4%%date:~-7,2%%date:~-10,2%.txt

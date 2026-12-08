@@ -16,7 +16,10 @@
 -- ======================================================================
 SET NOCOUNT ON;
 
-DECLARE @carpeta_respaldo NVARCHAR(260) = N'C:\RespaldosSQL\consultora_pymes_core\';
+-- (2026-12-08) Destino cambiado a la carpeta de OneDrive del usuario
+-- (suscripción de 100 GB activa, confirmada) para que el respaldo quede
+-- sincronizado en la nube automáticamente, sin pasos manuales extra.
+DECLARE @carpeta_respaldo NVARCHAR(260) = N'C:\proyecto luis\OneDrive\RespaldosSQL\consultora_pymes_core\';
 DECLARE @nombre_bd       NVARCHAR(128) = N'consultora_pymes_core';
 DECLARE @sello_fecha     NVARCHAR(20)  = CONVERT(NVARCHAR(8), GETDATE(), 112)  -- YYYYMMDD
                                         + '_' + REPLACE(CONVERT(NVARCHAR(8), GETDATE(), 108), ':', ''); -- HHMMSS
