@@ -3688,11 +3688,24 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
         mapa_items_variable = _mapa_items_costo_variable(conn)
         overrides = _cargar_overrides_ventas_proyectadas(conn)
         hoy_periodo = (hoy.year, hoy.month)
+        # El % histórico y la venta promedio se calculan UNA SOLA VEZ,
+        # anclados en los últimos `meses_historial` meses REALES cerrados
+        # respecto a hoy -- y se aplican igual a TODOS los meses futuros
+        # (salvo override manual puntual). Si en vez de esto se recalculara
+        # por cada mes futuro `p` usando (p, 6 meses antes de p) como
+        # ventana, esa ventana terminaría "comiéndose" otros meses futuros
+        # sin venta real (cuentan como $0), diluyendo el promedio hasta
+        # $0 a medida que `p` se aleja de hoy -- bug real encontrado el
+        # 2026-12-08 al revisar la vista Mensual con datos de ejemplo
+        # (el costo proyectado caía a $0 desde ~6 meses adelante y se
+        # quedaba ahí para siempre). Ver Hallazgo #41.
+        pct = _pct_costo_variable_historico(conn, hoy.year, hoy.month, mapa_items_variable)
+        venta_promedio_fija = _venta_proyectada_mes(conn, hoy.year, hoy.month, {})
         for p in periodos:
             if p <= hoy_periodo:
                 continue  # solo meses estrictamente futuros al mes en curso
-            pct = _pct_costo_variable_historico(conn, p[0], p[1], mapa_items_variable)
-            venta_proy = _venta_proyectada_mes(conn, p[0], p[1], overrides)
+            anio_mes_p = f"{p[0]}-{p[1]:02d}"
+            venta_proy = overrides.get(anio_mes_p, venta_promedio_fija)
             costo_var_proy = venta_proy * pct
             if costo_var_proy:
                 acc.sumar(
