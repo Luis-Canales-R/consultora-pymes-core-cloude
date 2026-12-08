@@ -762,7 +762,90 @@ async function loadFlujoCaja() {
   }
 }
 
+// --- Fase C (2026-12-08): ventas proyectadas (override manual) + Forecast Accuracy ---
+
+async function loadVentasProyectadas() {
+  const tbody = document.querySelector("#tabla-ventas-proyectadas tbody");
+  tbody.innerHTML = "<tr><td colspan='3'>Cargando…</td></tr>";
+  try {
+    const rows = await apiGet("/flujo-caja/ventas-proyectadas");
+    tbody.innerHTML = rows.length
+      ? rows
+          .map(
+            (r) => `<tr>
+              <td>${r.anio_mes}</td>
+              <td>${fmtMoney(r.monto_proyectado)}</td>
+              <td><button type="button" class="btn-eliminar-venta-proy" data-mes="${r.anio_mes}">Quitar</button></td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="3">(sin overrides manuales — se usa el promedio móvil automático en todos los meses futuros)</td></tr>`;
+    tbody.querySelectorAll(".btn-eliminar-venta-proy").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm(`¿Quitar el override de ${btn.dataset.mes}? Ese mes volverá a usar el promedio móvil automático.`)) return;
+        await apiDelete(`/flujo-caja/ventas-proyectadas/${btn.dataset.mes}`);
+        loadVentasProyectadas();
+        loadFlujoCaja();
+      });
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="3" style="color:#b42318;">${err.message}</td></tr>`;
+  }
+}
+
+async function loadForecastAccuracy() {
+  const tbody = document.querySelector("#tabla-forecast-accuracy tbody");
+  tbody.innerHTML = "<tr><td colspan='8'>Cargando…</td></tr>";
+  try {
+    const data = await apiGet("/flujo-caja/forecast-accuracy?meses=6");
+    tbody.innerHTML = data.filas.length
+      ? data.filas
+          .map(
+            (f) => `<tr>
+              <td>${f.anio_mes}</td>
+              <td>${f.pct_costo_variable_usado}%</td>
+              <td>${fmtMoney(f.venta_proyectada)}</td>
+              <td>${fmtMoney(f.venta_real)}</td>
+              <td>${fmtMoney(f.costo_variable_proyectado)}</td>
+              <td>${fmtMoney(f.costo_variable_real)}</td>
+              <td>${fmtMoneySigned(f.diferencia)}</td>
+              <td>${f.pct_desvio === null ? "—" : f.pct_desvio + "%"}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="8">(todavía no hay meses cerrados con suficiente histórico)</td></tr>`;
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:#b42318;">${err.message}</td></tr>`;
+  }
+}
+
+function initFlujoCajaFaseC() {
+  const form = document.getElementById("form-venta-proyectada");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = document.getElementById("msg-venta-proyectada");
+    msg.textContent = "";
+    const anio_mes = document.getElementById("fc-venta-proy-mes").value; // input[type=month] -> "YYYY-MM"
+    const monto_proyectado = Number(document.getElementById("fc-venta-proy-monto").value);
+    try {
+      await apiPost("/flujo-caja/ventas-proyectadas", { anio_mes, monto_proyectado });
+      msg.textContent = "Override guardado.";
+      msg.style.color = "#1a7f37";
+      form.reset();
+      loadVentasProyectadas();
+      loadFlujoCaja();
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.style.color = "#b42318";
+    }
+  });
+  loadVentasProyectadas();
+  loadForecastAccuracy();
+}
+
 function initFlujoCaja() {
+  initFlujoCajaFaseC();
   document.querySelectorAll(".subnav-btn[data-subvista-fc]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".subnav-btn[data-subvista-fc]").forEach((b) => b.classList.remove("active"));

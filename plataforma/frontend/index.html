@@ -323,6 +323,40 @@
           <tbody></tbody>
         </table>
       </div>
+
+      <!-- FASE C (2026-12-08): Costos variables proyectados + Forecast Accuracy -->
+      <div class="panel-header" style="margin-top:24px;">
+        <h3>Fase C — Ventas proyectadas (override manual) y Forecast Accuracy</h3>
+      </div>
+      <p class="hint">La fila "Costos variables proyectados" de la cascada Mensual (solo para meses futuros) estima el costo variable como % histórico (últimos 6 meses) × venta proyectada. Por defecto la venta proyectada es el promedio móvil de los últimos 6 meses reales; si tienes mejor información para un mes puntual (ej. un contrato ya firmado), sobrescríbela aquí. Es informativa: no se suma al saldo de Liquidez, porque proyectar solo el costo sin proyectar también el ingreso distorsionaría el saldo.</p>
+
+      <form id="form-venta-proyectada" class="form-grid">
+        <label>Mes <input type="month" id="fc-venta-proy-mes" required></label>
+        <label>Venta proyectada ($) <input type="number" id="fc-venta-proy-monto" min="0" step="1" required></label>
+        <button type="submit">Guardar override</button>
+      </form>
+      <span class="form-msg" id="msg-venta-proyectada"></span>
+
+      <table class="data-table" id="tabla-ventas-proyectadas">
+        <thead><tr><th>Mes</th><th>Venta proyectada (override manual)</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+
+      <div class="panel-header" style="margin-top:24px;">
+        <h3>Forecast Accuracy (proyectado vs. real, últimos meses cerrados)</h3>
+      </div>
+      <p class="hint">Para cada mes ya cerrado, muestra lo que se habría proyectado en ese momento (calculado solo con datos anteriores a ese mes) contra lo que realmente ocurrió.</p>
+      <div class="tabla-scroll">
+        <table class="data-table" id="tabla-forecast-accuracy">
+          <thead>
+            <tr>
+              <th>Mes</th><th>% costo variable usado</th><th>Venta proyectada</th><th>Venta real</th>
+              <th>Costo var. proyectado</th><th>Costo var. real</th><th>Diferencia</th><th>% desvío</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- FASE B: Compromisos recurrentes (plantilla de documento recurrente) + Créditos/Préstamos -->

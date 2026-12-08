@@ -3362,6 +3362,119 @@ def _cargar_cuenta_default(conn, codigo):
     return row["id_cuenta"] if row else None
 
 
+# ----------------------------------------------------------------------
+# Flujo de Caja Proyectado -- Fase C: Costos variables proyectados +
+# Forecast Accuracy (2026-12-08). Ver sql/flujo_caja_fase_c_costos_
+# variables.sql para el diseño completo. A diferencia de las Fases A/B
+# (que reparten DOCUMENTOS reales ya existentes), la Fase C estima el
+# costo variable de ventas futuras que todavía no existen como
+# documento -- por eso usa sus propios helpers de agregación mensual en
+# vez de reutilizar `_construir_cascada_flujo_caja`.
+# ----------------------------------------------------------------------
+
+def _meses_anteriores(anio, mes, n):
+    """Lista de n tuplas (anio, mes) estrictamente anteriores a (anio, mes),
+    en orden cronológico ascendente."""
+    out = []
+    a, m = anio, mes
+    for _ in range(n):
+        a, m = (a - 1, 12) if m == 1 else (a, m - 1)
+        out.append((a, m))
+    out.reverse()
+    return out
+
+
+def _mes_anterior(anio, mes):
+    return (anio - 1, 12) if mes == 1 else (anio, mes - 1)
+
+
+def _ventas_reales_mes(conn, anio, mes):
+    row = db.fetch_one_dict(
+        conn,
+        """SELECT SUM(monto_neto) AS total
+           FROM tbl_ventas_devengadas
+           WHERE estado_venta <> 'ANULADO'
+             AND YEAR(fecha_emision) = ? AND MONTH(fecha_emision) = ?""",
+        (anio, mes),
+    )
+    return float(row["total"]) if row and row["total"] is not None else 0.0
+
+
+def _mapa_items_costo_variable(conn):
+    """id_item -> True/False según si su cuenta de Costo/Gasto mapeada
+    (o la cuenta por defecto, si el ítem no tiene override) está marcada
+    como es_costo_variable = 1 en cat_plan_cuentas."""
+    id_cuenta_costo_gasto_default = _cargar_cuenta_default(conn, _CUENTA_DEFAULT_COSTO_GASTO_CODIGO)
+    es_variable = {
+        r["id_cuenta"]: bool(r["es_costo_variable"])
+        for r in db.fetch_dicts(conn, "SELECT id_cuenta, es_costo_variable FROM cat_plan_cuentas")
+    }
+    mapa = {}
+    for it in db.fetch_dicts(conn, "SELECT id_item, id_cuenta_costo_gasto FROM tbl_productos_servicios"):
+        id_cuenta = it["id_cuenta_costo_gasto"] or id_cuenta_costo_gasto_default
+        mapa[it["id_item"]] = es_variable.get(id_cuenta, False)
+    return mapa
+
+
+def _costo_variable_real_mes(conn, anio, mes, mapa_items_variable):
+    """Suma de tbl_compras_detalle del mes cuya cuenta (vía ítem) está
+    marcada como variable. Las líneas de materia prima/insumos
+    (id_insumo, sin cuenta contable mapeada todavía -- ver Backlog Tarea
+    #48) se asumen variables por defecto: es la lectura razonable para
+    materia prima directa, y de lo contrario quedarían siempre fuera del
+    cálculo sin ninguna forma de incluirlas."""
+    total = 0.0
+    for r in db.fetch_dicts(
+        conn,
+        """SELECT cd.subtotal_neto, cd.id_item, cd.id_insumo
+           FROM tbl_compras_detalle cd
+           INNER JOIN tbl_ordenes_compra oc ON oc.id_orden_compra = cd.id_orden_compra
+           WHERE oc.estado_oc <> 'ANULADA'
+             AND YEAR(oc.fecha_emision) = ? AND MONTH(oc.fecha_emision) = ?""",
+        (anio, mes),
+    ):
+        if r["id_insumo"] is not None:
+            total += float(r["subtotal_neto"])
+        elif mapa_items_variable.get(r["id_item"]):
+            total += float(r["subtotal_neto"])
+    return total
+
+
+def _pct_costo_variable_historico(conn, anio_ref, mes_ref, mapa_items_variable, meses_historial=6):
+    """% de costo variable sobre venta, calculado SOLO con los
+    `meses_historial` meses CERRADOS anteriores a (anio_ref, mes_ref) --
+    no incluye ese mes. Usado tanto para proyectar hacia adelante como
+    para el forecast accuracy retroactivo (de ahí el parámetro
+    `anio_ref, mes_ref` en vez de usar siempre "hoy")."""
+    total_ventas = 0.0
+    total_costo_var = 0.0
+    for (a, m) in _meses_anteriores(anio_ref, mes_ref, meses_historial):
+        total_ventas += _ventas_reales_mes(conn, a, m)
+        total_costo_var += _costo_variable_real_mes(conn, a, m, mapa_items_variable)
+    return (total_costo_var / total_ventas) if total_ventas > 0 else 0.0
+
+
+def _venta_proyectada_mes(conn, anio, mes, overrides, meses_historial=6):
+    """Venta estimada para (anio, mes): el override manual del usuario si
+    existe (tbl_ventas_proyectadas_manual), si no, el promedio móvil de
+    ventas reales de los `meses_historial` meses anteriores."""
+    anio_mes = f"{anio}-{mes:02d}"
+    if anio_mes in overrides:
+        return overrides[anio_mes]
+    meses = _meses_anteriores(anio, mes, meses_historial)
+    if not meses:
+        return 0.0
+    total = sum(_ventas_reales_mes(conn, a, m) for (a, m) in meses)
+    return total / len(meses)
+
+
+def _cargar_overrides_ventas_proyectadas(conn):
+    return {
+        r["anio_mes"]: float(r["monto_proyectado"])
+        for r in db.fetch_dicts(conn, "SELECT anio_mes, monto_proyectado FROM tbl_ventas_proyectadas_manual")
+    }
+
+
 def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
     periodos = _rango_periodos(fecha_inicio, fecha_fin, modo)
     acc = _CascadaAcumulador(periodos)
@@ -3557,21 +3670,58 @@ def _construir_cascada_flujo_caja(conn, fecha_inicio, fecha_fin, modo):
             a["id_cuenta_gasto_financiero"], a["id_cuenta_pasivo"], a["id_cuenta_seguro"], a["id_cuenta_comision"],
         )
 
+    # Fase C (2026-12-08) -- Costos variables proyectados: a diferencia de
+    # todo lo anterior (documentos reales), esto es una ESTIMACIÓN para
+    # meses futuros que todavía no tienen ninguna venta real. Se agrega
+    # como sección aparte, puramente informativa -- a propósito NO se
+    # suma a Margen Bruto/Liquidez en _serializar_cascada (ver diseño en
+    # sql/flujo_caja_fase_c_costos_variables.sql): proyectar solo el
+    # costo sin proyectar también el ingreso de la venta que lo origina
+    # distorsionaría la liquidez. Solo tiene sentido en modo "mensual"
+    # (es la granularidad natural de este tipo de estimación).
+    if modo == "mensual":
+        mapa_items_variable = _mapa_items_costo_variable(conn)
+        overrides = _cargar_overrides_ventas_proyectadas(conn)
+        hoy_periodo = (hoy.year, hoy.month)
+        for p in periodos:
+            if p <= hoy_periodo:
+                continue  # solo meses estrictamente futuros al mes en curso
+            pct = _pct_costo_variable_historico(conn, p[0], p[1], mapa_items_variable)
+            venta_proy = _venta_proyectada_mes(conn, p[0], p[1], overrides)
+            costo_var_proy = venta_proy * pct
+            if costo_var_proy:
+                acc.sumar(
+                    "COSTOS_VARIABLES_PROYECTADOS",
+                    "costo_variable_proyectado",
+                    "Costo variable proyectado (estimado -- no afecta Liquidez)",
+                    p,
+                    -costo_var_proy,
+                )
+
     return periodos, acc, iva_por_periodo
 
 
-def _secciones_orden():
+def _secciones_orden(modo):
     # Fase B (2026-12-05): ya no existe una sección "Compromisos" separada
     # -- los compromisos recurrentes (arriendos, servicios, sueldos) se
     # generan como Compras/Gastos reales y aparecen solos en Costos/Gastos;
     # el capital de los créditos aparece en "Otros movimientos".
-    return [
+    secciones = [
         ("INGRESOS", "Ingresos"),
         ("COSTOS", "Costos"),
         ("GASTOS", "Gastos"),
         ("OTROS_FINANCIAMIENTO", "Otros movimientos (financiamiento / patrimonio / capital de créditos)"),
         ("SIN_CLASIFICAR", "Sin clasificar"),
     ]
+    # Fase C (2026-12-08): solo se agrega -y solo tiene datos- en modo
+    # mensual (ver _construir_cascada_flujo_caja). Se mantiene fuera de
+    # la lista en diario/anual para no mostrar una sección vacía.
+    if modo == "mensual":
+        secciones.append((
+            "COSTOS_VARIABLES_PROYECTADOS",
+            "Costos variables proyectados (estimado -- informativo, no afecta Liquidez)",
+        ))
+    return secciones
 
 
 def _serializar_cascada(periodos, acc, iva_por_periodo, modo, saldo_apertura_ventana):
@@ -3579,7 +3729,7 @@ def _serializar_cascada(periodos, acc, iva_por_periodo, modo, saldo_apertura_ven
 
     secciones_resp = []
     subtotales_seccion = {}
-    for clave_seccion, nombre_seccion in _secciones_orden():
+    for clave_seccion, nombre_seccion in _secciones_orden(modo):
         filas = []
         subtotal = {p: 0.0 for p in periodos}
         for (seccion, clave_fila), valores in acc.datos.items():
@@ -3701,6 +3851,115 @@ def flujo_caja_cascada_anual():
     resp = _serializar_cascada(periodos, acc, iva_por_periodo, "anual", saldo_apertura)
     resp["hoy"] = hoy.isoformat()
     return jsonify(resp)
+
+
+# --- Flujo de Caja Proyectado -- Fase C: ventas proyectadas (override manual)
+# y Forecast Accuracy (2026-12-08). Ver sql/flujo_caja_fase_c_costos_
+# variables.sql para el diseño completo. -----------------------------------
+
+@app.route("/api/flujo-caja/ventas-proyectadas", methods=["GET"])
+def listar_ventas_proyectadas_manual():
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    rows = db.fetch_dicts(
+        conn, "SELECT anio_mes, monto_proyectado FROM tbl_ventas_proyectadas_manual ORDER BY anio_mes"
+    )
+    conn.close()
+    return jsonify(rows)
+
+
+@app.route("/api/flujo-caja/ventas-proyectadas", methods=["POST"])
+def guardar_venta_proyectada_manual():
+    """Crea o reemplaza el override manual de venta proyectada de un mes
+    puntual (ej. un contrato ya firmado). Si el usuario quiere volver a
+    confiar en el promedio móvil automático, debe eliminar el override
+    (DELETE) -- no existe un valor "vacío" que signifique eso."""
+    err = _requiere_mssql()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    anio_mes = str(data.get("anio_mes") or "").strip()
+    partes = anio_mes.split("-")
+    if len(partes) != 2 or len(partes[0]) != 4 or len(partes[1]) != 2 or not anio_mes.replace("-", "").isdigit():
+        return error("anio_mes debe tener formato YYYY-MM.")
+    try:
+        monto = float(data.get("monto_proyectado"))
+    except (TypeError, ValueError):
+        return error("monto_proyectado debe ser numérico.")
+    if monto < 0:
+        return error("monto_proyectado no puede ser negativo.")
+    conn = db.get_conn()
+    existe = db.fetch_one_dict(conn, "SELECT 1 FROM tbl_ventas_proyectadas_manual WHERE anio_mes = ?", (anio_mes,))
+    if existe:
+        conn.execute(
+            "UPDATE tbl_ventas_proyectadas_manual SET monto_proyectado = ? WHERE anio_mes = ?", (monto, anio_mes)
+        )
+    else:
+        conn.execute(
+            "INSERT INTO tbl_ventas_proyectadas_manual (anio_mes, monto_proyectado) VALUES (?, ?)",
+            (anio_mes, monto),
+        )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/flujo-caja/ventas-proyectadas/<anio_mes>", methods=["DELETE"])
+def eliminar_venta_proyectada_manual(anio_mes):
+    err = _requiere_mssql()
+    if err:
+        return err
+    conn = db.get_conn()
+    conn.execute("DELETE FROM tbl_ventas_proyectadas_manual WHERE anio_mes = ?", (anio_mes,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/flujo-caja/forecast-accuracy", methods=["GET"])
+def flujo_caja_forecast_accuracy():
+    """Para cada uno de los últimos `meses` meses ya CERRADOS, compara lo
+    que se habría proyectado en ese momento (% histórico + venta
+    proyectada, calculados solo con datos anteriores a ese mes, para que
+    la comparación sea justa / no usar información que en su momento no
+    existía) contra el costo variable y la venta reales de ese mes."""
+    err = _requiere_mssql()
+    if err:
+        return err
+    try:
+        meses = int(request.args.get("meses", 6))
+    except ValueError:
+        return error("meses debe ser un entero.")
+    conn = db.get_conn()
+    overrides = _cargar_overrides_ventas_proyectadas(conn)
+    mapa_items_variable = _mapa_items_costo_variable(conn)
+    hoy = date.today()
+    anio, mes = _mes_anterior(hoy.year, hoy.month)  # el mes en curso no está cerrado
+    filas = []
+    for _ in range(meses):
+        pct = _pct_costo_variable_historico(conn, anio, mes, mapa_items_variable)
+        venta_proyectada = _venta_proyectada_mes(conn, anio, mes, overrides)
+        costo_proyectado = venta_proyectada * pct
+        venta_real = _ventas_reales_mes(conn, anio, mes)
+        costo_real = _costo_variable_real_mes(conn, anio, mes, mapa_items_variable)
+        diferencia = costo_real - costo_proyectado
+        pct_desvio = (diferencia / costo_proyectado * 100) if costo_proyectado else None
+        filas.append({
+            "anio_mes": f"{anio}-{mes:02d}",
+            "venta_proyectada": round(venta_proyectada, 2),
+            "venta_real": round(venta_real, 2),
+            "pct_costo_variable_usado": round(pct * 100, 2),
+            "costo_variable_proyectado": round(costo_proyectado, 2),
+            "costo_variable_real": round(costo_real, 2),
+            "diferencia": round(diferencia, 2),
+            "pct_desvio": round(pct_desvio, 2) if pct_desvio is not None else None,
+        })
+        anio, mes = _mes_anterior(anio, mes)
+    conn.close()
+    filas.reverse()
+    return jsonify({"filas": filas})
 
 
 # --- Carga masiva de Caja (Fase 5) -----------------------------------------
