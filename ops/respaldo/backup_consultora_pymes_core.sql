@@ -28,10 +28,14 @@ DECLARE @sql             NVARCHAR(MAX);
 
 PRINT 'Iniciando respaldo de ' + @nombre_bd + ' hacia: ' + @ruta_archivo;
 
+-- Nota (2026-12-08): WITH COMPRESSION no está disponible en SQL Server
+-- Express (es una función de las ediciones Standard/Enterprise); si se
+-- incluye, el BACKUP DATABASE falla con el error 1844. Por eso NO se usa
+-- aquí -- el respaldo simplemente pesa un poco más sin comprimir.
 SET @sql = N'
 BACKUP DATABASE ' + QUOTENAME(@nombre_bd) + N'
 TO DISK = ''' + @ruta_archivo + N'''
-WITH COMPRESSION, CHECKSUM, STATS = 10,
+WITH CHECKSUM, STATS = 10,
      NAME = ''' + @nombre_bd + N' - Respaldo completo'';';
 
 EXEC sp_executesql @sql;

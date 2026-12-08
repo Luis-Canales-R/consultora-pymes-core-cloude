@@ -32,7 +32,10 @@ REM con un certificado validado por una entidad de confianza -- SQL Server
 REM Express usa un certificado autofirmado, asi que sin -C la conexion
 REM falla con "SSL Provider: La cadena de certificacion fue emitida por una
 REM entidad en la que no se confia."
-sqlcmd -S "%SERVIDOR%" -E -C -i "%CARPETA_SCRIPT%backup_consultora_pymes_core.sql" >> "%ARCHIVO_LOG%" 2>&1
+REM -b = si un comando SQL falla, sqlcmd termina con codigo de salida
+REM distinto de cero. Sin esto, un BACKUP DATABASE fallido no se detecta
+REM aqui abajo (el .bat seguia e imprimia "Respaldo OK" igual).
+sqlcmd -S "%SERVIDOR%" -E -C -b -i "%CARPETA_SCRIPT%backup_consultora_pymes_core.sql" >> "%ARCHIVO_LOG%" 2>&1
 
 if %ERRORLEVEL% NEQ 0 (
     echo [%date% %time%] ERROR: el respaldo fallo. Ver log arriba. >> "%ARCHIVO_LOG%"
