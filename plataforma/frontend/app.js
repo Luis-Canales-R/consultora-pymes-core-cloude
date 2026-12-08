@@ -1308,6 +1308,10 @@ function initBusquedaTabla(inputId, tablaSelector) {
 }
 
 async function loadCatalogos() {
+  // Igual que el bug del Hallazgo #31 (Compromisos y Créditos): si el usuario
+  // entra directo a esta pantalla sin pasar antes por otra vista, los selects
+  // compartidos (Plan de Cuentas, Centro de Costo, etc.) quedan vacíos.
+  await refreshAllSelects();
   const [terceros, productos, centros] = await Promise.all([
     apiGet("/terceros"),
     apiGet("/productos"),
