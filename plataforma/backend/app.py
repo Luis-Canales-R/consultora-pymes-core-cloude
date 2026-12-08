@@ -3384,7 +3384,12 @@ def _meses_anteriores(anio, mes, n):
     return out
 
 
-def _mes_anterior(anio, mes):
+def _mes_anterior_tupla(anio, mes):
+    """Como `_mes_anterior` (más abajo en este archivo) pero operando sobre
+    (anio, mes) como enteros separados en vez de un string 'YYYY-MM' --
+    nombre distinto a propósito para no chocar con esa otra función
+    (ya existente, usada por el módulo de Comparación entre Periodos),
+    que de lo contrario quedaría silenciosamente sobrescrita."""
     return (anio - 1, 12) if mes == 1 else (anio, mes - 1)
 
 
@@ -3936,7 +3941,7 @@ def flujo_caja_forecast_accuracy():
     overrides = _cargar_overrides_ventas_proyectadas(conn)
     mapa_items_variable = _mapa_items_costo_variable(conn)
     hoy = date.today()
-    anio, mes = _mes_anterior(hoy.year, hoy.month)  # el mes en curso no está cerrado
+    anio, mes = _mes_anterior_tupla(hoy.year, hoy.month)  # el mes en curso no está cerrado
     filas = []
     for _ in range(meses):
         pct = _pct_costo_variable_historico(conn, anio, mes, mapa_items_variable)
@@ -3956,7 +3961,7 @@ def flujo_caja_forecast_accuracy():
             "diferencia": round(diferencia, 2),
             "pct_desvio": round(pct_desvio, 2) if pct_desvio is not None else None,
         })
-        anio, mes = _mes_anterior(anio, mes)
+        anio, mes = _mes_anterior_tupla(anio, mes)
     conn.close()
     filas.reverse()
     return jsonify({"filas": filas})
