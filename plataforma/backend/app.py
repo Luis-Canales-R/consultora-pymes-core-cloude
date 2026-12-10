@@ -2017,6 +2017,47 @@ def _resolver_id_cuenta_padre(conn, codigo_cuenta_padre):
     return padre["id_cuenta"] if padre else None
 
 
+# Cuentas "reservadas" del sistema: a diferencia del resto del plan de
+# cuentas (100% data-driven por tipo_cuenta/id_cuenta asignado en cada
+# documento, ver Hallazgo #33), estos 3 stored procedures del motor de
+# costeo las referencian de forma DIRECTA -- por id_cuenta fijo (2125,
+# 5115) o por codigo_cuenta exacto (5.2.02.001) -- y no de forma genérica.
+# Cambiarles el Tipo de cuenta, desactivarlas o eliminarlas podría romper
+# esos SPs de forma silenciosa durante la homologación de un cliente
+# nuevo. Ver Hallazgo #43 (homologación) e Instructivo Técnico, sección
+# "Plan de Cuentas y cuentas reservadas", para el detalle completo.
+_CUENTAS_RESERVADAS_POR_ID = {
+    2125: (
+        "Honorarios Profesionales por Pagar (cuenta clearing de Honorarios "
+        "Subcontratados) -- referenciada por id_cuenta fijo en "
+        "sp_procesar_transaccion_externa, sp_procesar_etl_fase3, "
+        "generalizar_bom_recursos_costeo.sql y sp_cerrar_variacion_honorarios"
+    ),
+    5115: (
+        "Variación de Costeo en Honorarios (contra-cuenta del cierre de "
+        "variación de Fase 6) -- referenciada por id_cuenta fijo en "
+        "sp_cerrar_variacion_honorarios"
+    ),
+}
+_CODIGO_CUENTA_RESERVADA_CIF = "5.2.02.001"  # "CIF Absorbido", buscada por código exacto en sp_prorratear_cif_periodo
+
+
+def _motivo_cuenta_reservada(conn, id_cuenta):
+    """None si la cuenta no es reservada; si lo es, un texto explicando
+    por qué (para el mensaje de error al usuario)."""
+    if id_cuenta in _CUENTAS_RESERVADAS_POR_ID:
+        return _CUENTAS_RESERVADAS_POR_ID[id_cuenta]
+    cif = db.fetch_one_dict(
+        conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (_CODIGO_CUENTA_RESERVADA_CIF,)
+    )
+    if cif and cif["id_cuenta"] == id_cuenta:
+        return (
+            "CIF Absorbido (contra-cuenta de la absorción de Costos Indirectos de "
+            "Fabricación) -- referenciada por codigo_cuenta exacto en sp_prorratear_cif_periodo"
+        )
+    return None
+
+
 def _validar_payload_plan_cuentas(datos):
     """Validaciones de negocio compartidas por el alta individual, la
     edición y la carga masiva (upsert) de una cuenta del Plan de Cuentas."""
@@ -2167,6 +2208,13 @@ def editar_cuenta_plan(id_cuenta):
             conn.close()
             return error("Cuenta no encontrada", 404)
         if actual["tipo_cuenta"] != payload["tipo_cuenta"]:
+            motivo_reservada = _motivo_cuenta_reservada(conn, id_cuenta)
+            if motivo_reservada:
+                conn.close()
+                return error(
+                    f"Esta es una cuenta reservada del sistema ({motivo_reservada}): no se puede cambiar "
+                    f"su Tipo de cuenta en ningún caso, tenga o no movimientos todavía."
+                )
             tiene_movimientos = db.fetch_one_dict(
                 conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (id_cuenta,)
             )
@@ -2176,6 +2224,15 @@ def editar_cuenta_plan(id_cuenta):
                     "Esta cuenta ya tiene movimientos contables reales: no se puede cambiar su Tipo de "
                     "cuenta (distorsionaría el Estado de Resultados/Balance General histórico). Si el tipo "
                     "está mal, crea una cuenta nueva y desactiva esta."
+                )
+        if not payload.get("estado_activo", True):
+            motivo_reservada = _motivo_cuenta_reservada(conn, id_cuenta)
+            if motivo_reservada:
+                conn.close()
+                return error(
+                    f"Esta es una cuenta reservada del sistema ({motivo_reservada}): no se puede "
+                    f"desactivar (el resto del motor contable no verifica 'Activa', así que desactivarla "
+                    f"no detiene su uso interno, solo la ocultaría confusamente de los selects)."
                 )
         id_cuenta_padre = _resolver_id_cuenta_padre(conn, payload.get("codigo_cuenta_padre"))
         conn.execute(
@@ -2214,6 +2271,14 @@ def desactivar_cuenta_plan(id_cuenta):
         return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
     conn = db.get_conn()
     try:
+        motivo_reservada = _motivo_cuenta_reservada(conn, id_cuenta)
+        if motivo_reservada:
+            conn.close()
+            return error(
+                f"Esta es una cuenta reservada del sistema ({motivo_reservada}): no se puede desactivar "
+                f"ni eliminar, tenga o no movimientos todavía. Ver Instructivo Técnico, sección 'Plan de "
+                f"Cuentas y cuentas reservadas'."
+            )
         tiene_hijos = db.fetch_one_dict(conn, "SELECT 1 FROM cat_plan_cuentas WHERE id_cuenta_padre = ?", (id_cuenta,))
         tiene_movimientos = db.fetch_one_dict(conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (id_cuenta,))
         if not tiene_hijos and not tiene_movimientos:
@@ -2233,8 +2298,28 @@ def desactivar_cuenta_plan(id_cuenta):
 
 @app.route("/api/plan-cuentas/desactivar-masivo", methods=["POST"])
 def desactivar_plan_cuentas_masivo():
+    """A diferencia del resto de catálogos, no puede delegar ciegamente en
+    el helper genérico _desactivar_masivo: primero hay que descartar que
+    alguno de los ids seleccionados sea una cuenta reservada del sistema
+    (ver _motivo_cuenta_reservada) -- todo o nada, igual que el resto de
+    las validaciones conservadoras del proyecto."""
     if db.DB_ENGINE != "mssql":
         return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    payload = request.get_json(force=True) or {}
+    ids = payload.get("ids") or []
+    conn = db.get_conn()
+    try:
+        for id_cuenta in ids:
+            motivo_reservada = _motivo_cuenta_reservada(conn, id_cuenta)
+            if motivo_reservada:
+                conn.close()
+                return error(
+                    f"La selección incluye una cuenta reservada del sistema (id {id_cuenta}: "
+                    f"{motivo_reservada}), que no se puede desactivar. No se desactivó ninguna cuenta de "
+                    f"la selección."
+                )
+    finally:
+        conn.close()
     return _desactivar_masivo("cat_plan_cuentas", "id_cuenta", "estado_activo")
 
 
@@ -2336,15 +2421,27 @@ def _validar_fila_plan_cuentas(conn, datos, vistos):
     existente = db.fetch_one_dict(
         conn, "SELECT id_cuenta, tipo_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (codigo,)
     )
-    if existente and existente["tipo_cuenta"] != datos["tipo_cuenta"]:
-        tiene_movimientos = db.fetch_one_dict(
-            conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (existente["id_cuenta"],)
-        )
-        if tiene_movimientos:
+    if existente:
+        motivo_reservada = _motivo_cuenta_reservada(conn, existente["id_cuenta"])
+        if motivo_reservada and existente["tipo_cuenta"] != datos["tipo_cuenta"]:
             return (
-                f"La cuenta '{codigo}' ya tiene movimientos contables reales: no se puede cambiar su Tipo "
-                f"de cuenta de '{existente['tipo_cuenta']}' a '{datos['tipo_cuenta']}'"
+                f"La cuenta '{codigo}' es una cuenta reservada del sistema ({motivo_reservada}): no se "
+                f"puede cambiar su Tipo de cuenta en ningún caso"
             )
+        if motivo_reservada and not datos.get("estado_activo", True):
+            return (
+                f"La cuenta '{codigo}' es una cuenta reservada del sistema ({motivo_reservada}): no se "
+                f"puede desactivar (columna Activa = No)"
+            )
+        if not motivo_reservada and existente["tipo_cuenta"] != datos["tipo_cuenta"]:
+            tiene_movimientos = db.fetch_one_dict(
+                conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (existente["id_cuenta"],)
+            )
+            if tiene_movimientos:
+                return (
+                    f"La cuenta '{codigo}' ya tiene movimientos contables reales: no se puede cambiar su "
+                    f"Tipo de cuenta de '{existente['tipo_cuenta']}' a '{datos['tipo_cuenta']}'"
+                )
 
     padre_codigo = datos.get("codigo_cuenta_padre")
     if padre_codigo:
