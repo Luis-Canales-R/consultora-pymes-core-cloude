@@ -656,6 +656,71 @@
           <div class="reporte-carga"></div>
         </div>
       </div>
+
+      <div class="panel" id="panel-plan-cuentas">
+        <div class="panel-header">
+          <h3>Plan de Cuentas</h3>
+          <a class="btn-export" href="/api/plan-cuentas/export" download>⬇ Descargar Excel</a>
+        </div>
+        <p class="hint" id="plan-cuentas-modo-demo" style="display:none">
+          El Plan de Cuentas solo existe en modo SQL Server (mssql). No disponible en modo demo (SQLite).
+        </p>
+        <p class="hint">Homologación de plan de cuentas para un cliente nuevo: para ajustar muchas cuentas a la vez (ej. marcar varias como Costo variable, o reclasificar su Subclasificación de resultado), usa mejor la carga masiva de abajo — exporta el Excel, edítalo, y vuelve a subirlo (actualiza las cuentas existentes por Código, no las duplica). Este formulario es para altas o ajustes puntuales de una sola cuenta.</p>
+        <form id="form-plan-cuenta" class="form-grid">
+          <label>Código <input name="codigo_cuenta" placeholder="ej. 5.1.02.001" required></label>
+          <label>Nombre <input name="nombre_cuenta" required></label>
+          <label>Código cuenta padre <input name="codigo_cuenta_padre" placeholder="opcional, ej. 5.1.02"></label>
+          <label>Tipo de cuenta
+            <select name="tipo_cuenta" required>
+              <option value="">(elegir)</option>
+              <option value="ACTIVO">Activo</option>
+              <option value="PASIVO">Pasivo</option>
+              <option value="PATRIMONIO">Patrimonio</option>
+              <option value="INGRESO">Ingreso</option>
+              <option value="COSTO">Costo</option>
+              <option value="GASTO">Gasto</option>
+            </select>
+          </label>
+          <label>Subclasificación resultado (solo Costo/Gasto)
+            <select name="subclasificacion_resultado">
+              <option value="">(no aplica / sin clasificar)</option>
+              <option value="COSTO_VENTA">Costo de Venta</option>
+              <option value="GAV">GAV (Gastos Admin. y Ventas)</option>
+              <option value="DEPRECIACION_AMORTIZACION">Depreciación y Amortización</option>
+              <option value="FINANCIERO">Resultado Financiero</option>
+              <option value="IMPUESTO">Impuesto a la Renta</option>
+            </select>
+          </label>
+          <label class="checkbox"><input type="checkbox" name="es_imputable" checked> Imputable (recibe asientos directamente)</label>
+          <label class="checkbox"><input type="checkbox" name="estado_activo" checked> Activa</label>
+          <label class="checkbox"><input type="checkbox" name="es_costo_variable"> Costo variable (afecta la proyección de Fase C)</label>
+          <button type="submit">Agregar cuenta</button>
+          <span class="form-msg" id="msg-plan-cuenta"></span>
+        </form>
+        <div class="tabla-toolbar">
+          <input type="search" class="buscar-tabla" id="buscar-plan-cuentas" placeholder="Buscar por código o nombre...">
+          <div class="acciones-masivas" data-modulo="plan_cuentas">
+            <button type="button" class="btn-link btn-link-danger" data-accion="desactivar-seleccionados" disabled>Desactivar seleccionados</button>
+            <span class="contador-seleccion"></span>
+          </div>
+        </div>
+        <div class="tabla-scroll">
+          <table class="data-table" id="tabla-plan-cuentas">
+            <thead><tr><th><input type="checkbox" data-accion="seleccionar-todos"></th><th>Código</th><th>Nombre</th><th>Tipo</th><th>Imputable</th><th>Activa</th><th>Subclasificación</th><th>Costo variable</th><th>Acciones</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="carga-masiva" id="carga-masiva-plan-cuentas" data-modulo="plan-cuentas">
+          <h4>Carga masiva (crear y/o homologar)</h4>
+          <p class="hint">Descarga la plantilla (o exporta el plan ya cargado arriba), ajusta Tipo de cuenta / Subclasificación / Costo variable / Activa fila por fila, y vuelve a subir el archivo: actualiza las cuentas cuyo Código ya existe y crea las que no.</p>
+          <a class="btn-export" href="/api/plan-cuentas/plantilla-carga" download>⬇ Descargar Plantilla</a>
+          <form class="form-carga-masiva">
+            <input type="file" accept=".xlsx" required>
+            <button type="submit">Cargar Excel</button>
+          </form>
+          <div class="reporte-carga"></div>
+        </div>
+      </div>
     </section>
 
     <!-- INFORMES -->

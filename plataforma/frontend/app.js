@@ -1204,7 +1204,7 @@ function initCompromisosYCreditos() {
 
 // Cache de la última carga de cada catálogo (para poblar el formulario al
 // editar sin tener que volver a pedir el registro al backend).
-const _catalogos = { terceros: [], productos: [], centros: [] };
+const _catalogos = { terceros: [], productos: [], centros: [], planCuentas: [] };
 
 // Funciones de reseteo visual de la selección masiva de cada tabla (una por
 // catálogo); loadCatalogos() las llama después de reconstruir las filas,
@@ -1312,14 +1312,23 @@ async function loadCatalogos() {
   // entra directo a esta pantalla sin pasar antes por otra vista, los selects
   // compartidos (Plan de Cuentas, Centro de Costo, etc.) quedan vacíos.
   await refreshAllSelects();
-  const [terceros, productos, centros] = await Promise.all([
+  const [terceros, productos, centros, planCuentas] = await Promise.all([
     apiGet("/terceros"),
     apiGet("/productos"),
     apiGet("/centros_costo"),
+    apiGet("/plan-cuentas"),
   ]);
   _catalogos.terceros = terceros;
   _catalogos.productos = productos;
   _catalogos.centros = centros;
+  _catalogos.planCuentas = planCuentas;
+
+  // El Plan de Cuentas solo existe en modo mssql (ver _obtener_plan_cuentas
+  // en app.py) -- en modo demo SQLite el endpoint devuelve siempre []. No
+  // hay un flag "modo_demo" explícito aquí (a diferencia de los Informes
+  // Financieros), así que se infiere de la lista vacía: en la práctica un
+  // cliente real siempre tiene al menos el plan de cuentas base cargado.
+  document.getElementById("plan-cuentas-modo-demo").style.display = planCuentas.length ? "none" : "";
 
   const tTerceros = document.querySelector("#tabla-terceros tbody");
   tTerceros.innerHTML = "";
@@ -1369,6 +1378,26 @@ async function loadCatalogos() {
         <button type="button" class="btn-link btn-link-danger" data-accion="desactivar" data-id="${c.id_centro_costo}">Desactivar</button>
       </td>`;
     tCentros.appendChild(tr);
+  });
+
+  const tPlanCuentas = document.querySelector("#tabla-plan-cuentas tbody");
+  tPlanCuentas.innerHTML = "";
+  planCuentas.forEach((c) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input type="checkbox" data-accion="seleccionar-fila" data-id="${c.id_cuenta}"></td>
+      <td>${c.codigo_cuenta}</td>
+      <td>${c.nombre_cuenta}</td>
+      <td>${c.tipo_cuenta}</td>
+      <td>${c.es_imputable ? "✓" : "—"}</td>
+      <td>${c.estado_activo ? "✓" : "—"}</td>
+      <td>${c.subclasificacion_resultado || "—"}</td>
+      <td>${c.es_costo_variable ? "✓" : "—"}</td>
+      <td class="acciones">
+        <button type="button" class="btn-link" data-accion="editar" data-id="${c.id_cuenta}">Editar</button>
+        <button type="button" class="btn-link btn-link-danger" data-accion="desactivar" data-id="${c.id_cuenta}">Desactivar</button>
+      </td>`;
+    tPlanCuentas.appendChild(tr);
   });
 
   // Reconstruir las filas (arriba) pierde el estado de los checkboxes Y el
@@ -1590,6 +1619,72 @@ function initFormCentro() {
         refreshCatalogCaches();
       } catch (err) {
         showMsg("msg-centro", err.message, false);
+      }
+    }
+  });
+}
+
+function initFormPlanCuenta() {
+  const form = document.getElementById("form-plan-cuenta");
+  const boton = form.querySelector("button[type=submit]");
+  boton.dataset.textoAlta = boton.textContent;
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = formToPayload(form);
+    const editingId = form.dataset.editingId;
+    try {
+      if (editingId) {
+        await apiPut(`/plan-cuentas/${editingId}`, payload);
+        showMsg("msg-plan-cuenta", "Cuenta actualizada.");
+      } else {
+        await apiPost("/plan-cuentas", payload);
+        showMsg("msg-plan-cuenta", "Cuenta agregada.");
+      }
+      delete form.dataset.editingId;
+      boton.textContent = boton.dataset.textoAlta;
+      const btnCancelar = form.querySelector(".btn-cancelar-edicion");
+      if (btnCancelar) btnCancelar.remove();
+      form.reset();
+      form.codigo_cuenta.readOnly = false;
+      form.es_imputable.checked = true;
+      form.estado_activo.checked = true;
+      loadCatalogos();
+      refreshCatalogCaches();
+    } catch (err) {
+      showMsg("msg-plan-cuenta", err.message, false);
+    }
+  });
+
+  document.querySelector("#tabla-plan-cuentas tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-accion]");
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.accion === "editar") {
+      const c = _catalogos.planCuentas.find((x) => x.id_cuenta === id);
+      if (!c) return;
+      form.codigo_cuenta.value = c.codigo_cuenta || "";
+      // El Código es la clave de homologación (upsert) de la carga masiva y
+      // el backend de edición ni siquiera lo recibe -- se deja de solo
+      // lectura mientras se edita para no sugerir que cambiarlo haría algo.
+      form.codigo_cuenta.readOnly = true;
+      form.nombre_cuenta.value = c.nombre_cuenta || "";
+      form.codigo_cuenta_padre.value = c.codigo_cuenta_padre || "";
+      form.tipo_cuenta.value = c.tipo_cuenta || "";
+      form.subclasificacion_resultado.value = c.subclasificacion_resultado || "";
+      form.es_imputable.checked = !!c.es_imputable;
+      form.estado_activo.checked = !!c.estado_activo;
+      form.es_costo_variable.checked = !!c.es_costo_variable;
+      entrarModoEdicion(form, id, boton, () => { form.codigo_cuenta.readOnly = false; });
+      form.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else if (btn.dataset.accion === "desactivar") {
+      if (!confirm("¿Desactivar esta cuenta? Si no tiene movimientos ni cuentas hijas se elimina directamente; si tiene historia, solo se desactiva (deja de aparecer en listados y selectores, pero no se borra ni afecta a sus movimientos ya registrados).")) return;
+      try {
+        await apiDelete(`/plan-cuentas/${id}`);
+        loadCatalogos();
+        refreshCatalogCaches();
+      } catch (err) {
+        showMsg("msg-plan-cuenta", err.message, false);
       }
     }
   });
@@ -1922,12 +2017,15 @@ document.addEventListener("DOMContentLoaded", () => {
   initFormTercero();
   initFormProducto();
   initFormCentro();
+  initFormPlanCuenta();
   initAccionesMasivas("terceros", "#tabla-terceros", "/terceros", "msg-tercero");
   initAccionesMasivas("productos", "#tabla-productos", "/productos", "msg-producto");
   initAccionesMasivas("centros_costo", "#tabla-centros", "/centros_costo", "msg-centro");
+  initAccionesMasivas("plan_cuentas", "#tabla-plan-cuentas", "/plan-cuentas", "msg-plan-cuenta");
   initBusquedaTabla("buscar-terceros", "#tabla-terceros");
   initBusquedaTabla("buscar-productos", "#tabla-productos");
   initBusquedaTabla("buscar-centros", "#tabla-centros");
+  initBusquedaTabla("buscar-plan-cuentas", "#tabla-plan-cuentas");
   const onCargaMasivaOk = () => {
     loadCatalogos();
     refreshCatalogCaches();
@@ -1935,6 +2033,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initCargaMasiva("terceros", onCargaMasivaOk);
   initCargaMasiva("productos", onCargaMasivaOk);
   initCargaMasiva("centros_costo", onCargaMasivaOk);
+  initCargaMasiva("plan-cuentas", onCargaMasivaOk);
   initCargaMasiva("ventas", loadVentas);
   initCargaMasiva("compras", loadCompras);
   initCargaMasiva("caja", loadCaja);

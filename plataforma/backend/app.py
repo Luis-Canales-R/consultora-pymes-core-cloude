@@ -1982,6 +1982,441 @@ def listar_plan_cuentas():
     return jsonify(rows)
 
 
+# ---------------------------------------------------------------------------
+# Plan de Cuentas — mantenedor completo (homologación de plan de cuentas
+# para clientes nuevos; ver Instructivo Técnico, sección 8, y el documento
+# de plan del proyecto). Distinto de /api/catalogos/plan-cuentas (arriba),
+# que solo expone las cuentas imputables para selects de otros formularios.
+# Solo tiene sentido en modo mssql: el esquema sqlite/demo no tiene un plan
+# de cuentas real.
+# ---------------------------------------------------------------------------
+
+TIPOS_CUENTA_PLAN_VALIDOS = ("ACTIVO", "PASIVO", "PATRIMONIO", "INGRESO", "COSTO", "GASTO")
+SUBCLASIFICACIONES_RESULTADO_VALIDAS = ("COSTO_VENTA", "GAV", "DEPRECIACION_AMORTIZACION", "FINANCIERO", "IMPUESTO")
+
+
+def _naturaleza_por_tipo(tipo_cuenta):
+    """ACTIVO/COSTO/GASTO son cuentas de naturaleza DEUDORA (aumentan con
+    el Debe); PASIVO/PATRIMONIO/INGRESO son ACREEDORA (aumentan con el
+    Haber) -- convención estándar de partida doble, igual que el resto del
+    plan de cuentas ya cargado (ver crear_modulo_contabilidad_transacciones.sql)."""
+    return "DEUDORA" if tipo_cuenta in ("ACTIVO", "COSTO", "GASTO") else "ACREEDORA"
+
+
+def _nivel_por_codigo(codigo_cuenta):
+    """El nivel jerárquico de una cuenta es la cantidad de segmentos de su
+    código separados por punto (ej. '5.1.02.001' -> nivel 4), igual
+    convención que el plan de cuentas base ya cargado."""
+    return len([p for p in codigo_cuenta.split(".") if p != ""])
+
+
+def _resolver_id_cuenta_padre(conn, codigo_cuenta_padre):
+    if not codigo_cuenta_padre:
+        return None
+    padre = db.fetch_one_dict(conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (codigo_cuenta_padre,))
+    return padre["id_cuenta"] if padre else None
+
+
+def _validar_payload_plan_cuentas(datos):
+    """Validaciones de negocio compartidas por el alta individual, la
+    edición y la carga masiva (upsert) de una cuenta del Plan de Cuentas."""
+    tipo_cuenta = datos.get("tipo_cuenta")
+    if tipo_cuenta not in TIPOS_CUENTA_PLAN_VALIDOS:
+        return f"Tipo de cuenta inválido: '{tipo_cuenta}' (debe ser uno de {', '.join(TIPOS_CUENTA_PLAN_VALIDOS)})"
+    subclas = datos.get("subclasificacion_resultado")
+    if subclas and subclas not in SUBCLASIFICACIONES_RESULTADO_VALIDAS:
+        return (
+            f"Subclasificación de resultado inválida: '{subclas}' (debe ser una de "
+            f"{', '.join(SUBCLASIFICACIONES_RESULTADO_VALIDAS)} o vacío)"
+        )
+    if subclas and tipo_cuenta not in ("COSTO", "GASTO"):
+        return "Subclasificación de resultado solo aplica a cuentas de tipo COSTO o GASTO"
+    if datos.get("es_costo_variable") and tipo_cuenta not in ("COSTO", "GASTO"):
+        return "Costo variable solo aplica a cuentas de tipo COSTO o GASTO"
+    return None
+
+
+def _obtener_plan_cuentas():
+    if db.DB_ENGINE != "mssql":
+        return []
+    conn = db.get_conn()
+    rows = db.fetch_dicts(
+        conn,
+        """SELECT cp.id_cuenta, cp.codigo_cuenta, cp.nombre_cuenta, cp.nivel,
+                  cp.id_cuenta_padre, padre.codigo_cuenta AS codigo_cuenta_padre,
+                  cp.naturaleza, cp.tipo_cuenta, cp.es_imputable, cp.estado_activo,
+                  cp.clasificacion_corriente, cp.subclasificacion_resultado, cp.es_costo_variable
+           FROM cat_plan_cuentas cp
+           LEFT JOIN cat_plan_cuentas padre ON padre.id_cuenta = cp.id_cuenta_padre
+           ORDER BY cp.codigo_cuenta""",
+    )
+    conn.close()
+    return rows
+
+
+@app.route("/api/plan-cuentas", methods=["GET"])
+def listar_plan_cuentas_completo():
+    return jsonify(_obtener_plan_cuentas())
+
+
+@app.route("/api/plan-cuentas/export", methods=["GET"])
+def exportar_plan_cuentas():
+    filas = []
+    for r in _obtener_plan_cuentas():
+        fila = dict(r)
+        fila["es_imputable"] = "Sí" if fila.get("es_imputable") else "No"
+        fila["estado_activo"] = "Sí" if fila.get("estado_activo") else "No"
+        fila["es_costo_variable"] = "Sí" if fila.get("es_costo_variable") else "No"
+        cc = fila.get("clasificacion_corriente")
+        fila["clasificacion_corriente"] = "Sí" if cc else ("No" if cc is not None else "")
+        filas.append(fila)
+
+    columnas = [
+        ("Código", "codigo_cuenta", None),
+        ("Nombre", "nombre_cuenta", None),
+        ("Código cuenta padre", "codigo_cuenta_padre", None),
+        ("Tipo de cuenta", "tipo_cuenta", None),
+        ("Imputable", "es_imputable", None),
+        ("Activa", "estado_activo", None),
+        ("Clasificación corriente", "clasificacion_corriente", None),
+        ("Subclasificación resultado", "subclasificacion_resultado", None),
+        ("Costo variable", "es_costo_variable", None),
+    ]
+    wb = excel_export.libro_nuevo()
+    excel_export.agregar_hoja_tabla(wb, "Plan de Cuentas", columnas, filas)
+    return send_file(
+        excel_export.a_bytes(wb),
+        as_attachment=True,
+        download_name=excel_export.nombre_archivo("plan_cuentas"),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def _registrar_cuenta_plan(conn, datos):
+    """Inserta una cuenta nueva. NO hace commit (ver nota en
+    _registrar_tercero). id_cuenta se asigna con el mismo patrón MAX+1 que
+    usan los scripts de /sql (no es IDENTITY, ver
+    crear_modulo_contabilidad_transacciones.sql)."""
+    new_id = db.next_id(conn, "cat_plan_cuentas", "id_cuenta")
+    id_cuenta_padre = _resolver_id_cuenta_padre(conn, datos.get("codigo_cuenta_padre"))
+    tipo_cuenta = datos["tipo_cuenta"]
+    conn.execute(
+        """INSERT INTO cat_plan_cuentas
+               (id_cuenta, codigo_cuenta, nombre_cuenta, nivel, id_cuenta_padre,
+                naturaleza, tipo_cuenta, es_imputable, estado_activo,
+                subclasificacion_resultado, es_costo_variable)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            new_id, datos["codigo_cuenta"], datos["nombre_cuenta"],
+            _nivel_por_codigo(datos["codigo_cuenta"]), id_cuenta_padre,
+            _naturaleza_por_tipo(tipo_cuenta), tipo_cuenta,
+            1 if datos.get("es_imputable", True) else 0,
+            1 if datos.get("estado_activo", True) else 0,
+            datos.get("subclasificacion_resultado"),
+            1 if datos.get("es_costo_variable") else 0,
+        ),
+    )
+    return new_id
+
+
+@app.route("/api/plan-cuentas", methods=["POST"])
+def crear_cuenta_plan():
+    if db.DB_ENGINE != "mssql":
+        return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    payload = request.get_json(force=True)
+    missing = require_fields(payload, ["codigo_cuenta", "nombre_cuenta", "tipo_cuenta"])
+    if missing:
+        return error(missing)
+    payload["tipo_cuenta"] = (payload.get("tipo_cuenta") or "").upper()
+    payload["subclasificacion_resultado"] = (payload.get("subclasificacion_resultado") or "").upper() or None
+    motivo = _validar_payload_plan_cuentas(payload)
+    if motivo:
+        return error(motivo)
+    conn = db.get_conn()
+    try:
+        if db.fetch_one_dict(conn, "SELECT 1 FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (payload["codigo_cuenta"],)):
+            conn.close()
+            return error(f"Ya existe una cuenta con el código '{payload['codigo_cuenta']}'")
+        new_id = _registrar_cuenta_plan(conn, payload)
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        return error(f"No se pudo crear la cuenta: {exc}")
+    conn.close()
+    return jsonify({"id_cuenta": new_id}), 201
+
+
+@app.route("/api/plan-cuentas/<int:id_cuenta>", methods=["PUT"])
+def editar_cuenta_plan(id_cuenta):
+    if db.DB_ENGINE != "mssql":
+        return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    payload = request.get_json(force=True)
+    missing = require_fields(payload, ["nombre_cuenta", "tipo_cuenta"])
+    if missing:
+        return error(missing)
+    payload["tipo_cuenta"] = (payload.get("tipo_cuenta") or "").upper()
+    payload["subclasificacion_resultado"] = (payload.get("subclasificacion_resultado") or "").upper() or None
+    motivo = _validar_payload_plan_cuentas(payload)
+    if motivo:
+        return error(motivo)
+    conn = db.get_conn()
+    try:
+        actual = db.fetch_one_dict(conn, "SELECT tipo_cuenta FROM cat_plan_cuentas WHERE id_cuenta = ?", (id_cuenta,))
+        if not actual:
+            conn.close()
+            return error("Cuenta no encontrada", 404)
+        if actual["tipo_cuenta"] != payload["tipo_cuenta"]:
+            tiene_movimientos = db.fetch_one_dict(
+                conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (id_cuenta,)
+            )
+            if tiene_movimientos:
+                conn.close()
+                return error(
+                    "Esta cuenta ya tiene movimientos contables reales: no se puede cambiar su Tipo de "
+                    "cuenta (distorsionaría el Estado de Resultados/Balance General histórico). Si el tipo "
+                    "está mal, crea una cuenta nueva y desactiva esta."
+                )
+        id_cuenta_padre = _resolver_id_cuenta_padre(conn, payload.get("codigo_cuenta_padre"))
+        conn.execute(
+            """UPDATE cat_plan_cuentas
+               SET nombre_cuenta = ?, id_cuenta_padre = ?, tipo_cuenta = ?, naturaleza = ?,
+                   es_imputable = ?, estado_activo = ?, subclasificacion_resultado = ?, es_costo_variable = ?
+               WHERE id_cuenta = ?""",
+            (
+                payload["nombre_cuenta"], id_cuenta_padre, payload["tipo_cuenta"],
+                _naturaleza_por_tipo(payload["tipo_cuenta"]),
+                1 if payload.get("es_imputable", True) else 0,
+                1 if payload.get("estado_activo", True) else 0,
+                payload.get("subclasificacion_resultado"),
+                1 if payload.get("es_costo_variable") else 0,
+                id_cuenta,
+            ),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        return error(f"No se pudo editar la cuenta: {exc}")
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/plan-cuentas/<int:id_cuenta>", methods=["DELETE"])
+def desactivar_cuenta_plan(id_cuenta):
+    """Igual que el resto del proyecto (ver Hallazgo #13): nunca se borra
+    físicamente una cuenta con historia. Solo se elimina de verdad si no
+    tiene cuentas hijas ni movimientos contables reales (ej. una cuenta
+    creada por error el mismo día) -- en cualquier otro caso, se desactiva
+    (estado_activo = 0), que es lo que corresponde para una cuenta base del
+    plan de cuentas estándar que un cliente no usa."""
+    if db.DB_ENGINE != "mssql":
+        return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    conn = db.get_conn()
+    try:
+        tiene_hijos = db.fetch_one_dict(conn, "SELECT 1 FROM cat_plan_cuentas WHERE id_cuenta_padre = ?", (id_cuenta,))
+        tiene_movimientos = db.fetch_one_dict(conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (id_cuenta,))
+        if not tiene_hijos and not tiene_movimientos:
+            conn.execute("DELETE FROM cat_plan_cuentas WHERE id_cuenta = ?", (id_cuenta,))
+            accion = "eliminada"
+        else:
+            conn.execute("UPDATE cat_plan_cuentas SET estado_activo = 0 WHERE id_cuenta = ?", (id_cuenta,))
+            accion = "desactivada"
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        return error(f"No se pudo desactivar/eliminar la cuenta: {exc}")
+    conn.close()
+    return jsonify({"ok": True, "accion": accion})
+
+
+@app.route("/api/plan-cuentas/desactivar-masivo", methods=["POST"])
+def desactivar_plan_cuentas_masivo():
+    if db.DB_ENGINE != "mssql":
+        return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    return _desactivar_masivo("cat_plan_cuentas", "id_cuenta", "estado_activo")
+
+
+_COLUMNAS_PLANTILLA_PLAN_CUENTAS = [
+    ("Código", "codigo_cuenta", None),
+    ("Nombre", "nombre_cuenta", None),
+    ("Código cuenta padre", "codigo_cuenta_padre", None),
+    ("Tipo de cuenta", "tipo_cuenta", None),
+    ("Imputable", "es_imputable", None),
+    ("Activa", "estado_activo", None),
+    ("Subclasificación resultado", "subclasificacion_resultado", None),
+    ("Costo variable", "es_costo_variable", None),
+]
+_EJEMPLO_PLAN_CUENTAS = {
+    "codigo_cuenta": "5.1.02.001",
+    "nombre_cuenta": "BORRAR ESTA FILA - EJEMPLO",
+    "codigo_cuenta_padre": "5.1.02",
+    "tipo_cuenta": "COSTO",
+    "es_imputable": "Sí",
+    "estado_activo": "Sí",
+    "subclasificacion_resultado": "COSTO_VENTA",
+    "es_costo_variable": "Sí",
+}
+_INSTRUCTIVO_PLAN_CUENTAS = {
+    "titulo": "Instructivo de carga masiva — Plan de Cuentas",
+    "secciones": [
+        ("Antes de empezar", [
+            "Esta plantilla sirve tanto para CREAR cuentas nuevas como para ACTUALIZAR cuentas ya "
+            "cargadas (upsert por Código): si el Código ya existe, se actualiza esa cuenta; si no existe, "
+            "se crea una nueva. Es la forma recomendada de hacer la homologación de plan de cuentas para "
+            "un cliente nuevo: exporta el plan base ya cargado (botón \"Descargar Excel\"), ajusta Tipo de "
+            "cuenta / Subclasificación / Costo variable / Activa fila por fila en Excel, y sube el archivo "
+            "editado aquí.",
+            "Borra la fila de ejemplo (\"BORRAR ESTA FILA - EJEMPLO\") antes de cargar, o agrega tus filas "
+            "debajo de ella y bórrala al final.",
+            "La carga es TODO O NADA: si una sola fila del archivo tiene un error, NO se carga ninguna.",
+        ]),
+        ("Requisitos por columna", [
+            "Código: obligatorio. Formato jerárquico con puntos (ej. '5.1.02.001'), igual que el resto del "
+            "plan de cuentas ya cargado.",
+            "Nombre: obligatorio.",
+            "Código cuenta padre: opcional. Debe ser el Código de otra cuenta ya existente (o incluida más "
+            "arriba en este mismo archivo).",
+            "Tipo de cuenta: obligatorio. Uno de: ACTIVO, PASIVO, PATRIMONIO, INGRESO, COSTO, GASTO.",
+            "Imputable: Sí/No (vacío = Sí). Una cuenta NO imputable es solo de agrupación (no recibe "
+            "asientos directamente).",
+            "Activa: Sí/No (vacío = Sí).",
+            "Subclasificación resultado: solo para cuentas COSTO o GASTO. Uno de: COSTO_VENTA, GAV, "
+            "DEPRECIACION_AMORTIZACION, FINANCIERO, IMPUESTO, o vacío.",
+            "Costo variable: Sí/No (vacío = No). Solo aplica a cuentas COSTO o GASTO. Afecta la proyección "
+            "de Costos Variables del Flujo de Caja (Fase C).",
+        ]),
+        ("Importante: cuentas con movimientos ya registrados", [
+            "No se puede cambiar el Tipo de cuenta de una cuenta que YA tiene asientos contables reales "
+            "(distorsionaría el Estado de Resultados/Balance General histórico) -- esa fila se rechaza con "
+            "un error explícito. El resto de los campos (Nombre, Imputable, Activa, Subclasificación, Costo "
+            "variable) sí se puede actualizar siempre.",
+        ]),
+    ],
+}
+
+
+@app.route("/api/plan-cuentas/plantilla-carga", methods=["GET"])
+def plantilla_plan_cuentas():
+    contenido = carga_masiva.generar_plantilla(
+        "Plan de Cuentas", _COLUMNAS_PLANTILLA_PLAN_CUENTAS, _EJEMPLO_PLAN_CUENTAS, _INSTRUCTIVO_PLAN_CUENTAS,
+    )
+    return send_file(
+        contenido, as_attachment=True,
+        download_name="plantilla_plan_cuentas.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def _valor_bool_con_default(valores, encabezado, default):
+    """Como carga_masiva.valor_bool, pero una celda vacía/ausente respeta
+    el default documentado en el Instructivo (Sí para Imputable/Activa, No
+    para Costo variable) en vez de caer siempre a False -- valor_bool por
+    sí solo trata un campo vacío como 'checkbox sin marcar' (False), lo que
+    aquí desactivaría/dejaría-no-imputable por error cualquier fila donde
+    el usuario simplemente dejó la celda en blanco esperando el default."""
+    raw = valores.get(encabezado)
+    if raw is None or str(raw).strip() == "":
+        return default
+    return carga_masiva.valor_bool(valores, encabezado)
+
+
+def _validar_fila_plan_cuentas(conn, datos, vistos):
+    codigo = datos["codigo_cuenta"]
+    codigos_vistos = vistos.setdefault("codigos", set())
+    if codigo in codigos_vistos:
+        return f"El Código '{codigo}' está repetido en más de una fila de este archivo"
+    codigos_vistos.add(codigo)
+
+    motivo = _validar_payload_plan_cuentas(datos)
+    if motivo:
+        return motivo
+
+    existente = db.fetch_one_dict(
+        conn, "SELECT id_cuenta, tipo_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (codigo,)
+    )
+    if existente and existente["tipo_cuenta"] != datos["tipo_cuenta"]:
+        tiene_movimientos = db.fetch_one_dict(
+            conn, "SELECT 1 FROM tbl_asientos_detalle WHERE id_cuenta = ?", (existente["id_cuenta"],)
+        )
+        if tiene_movimientos:
+            return (
+                f"La cuenta '{codigo}' ya tiene movimientos contables reales: no se puede cambiar su Tipo "
+                f"de cuenta de '{existente['tipo_cuenta']}' a '{datos['tipo_cuenta']}'"
+            )
+
+    padre_codigo = datos.get("codigo_cuenta_padre")
+    if padre_codigo:
+        padre = db.fetch_one_dict(conn, "SELECT 1 FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (padre_codigo,))
+        if not padre and padre_codigo not in codigos_vistos:
+            return (
+                f"El Código cuenta padre '{padre_codigo}' no existe (ni en la base ya cargada ni en una "
+                f"fila anterior de este archivo)"
+            )
+    return None
+
+
+def _registrar_fila_plan_cuentas(conn, datos):
+    """Upsert por codigo_cuenta: actualiza la cuenta si el Código ya existe,
+    la crea si no -- a diferencia del resto de catálogos (solo alta), porque
+    el caso de uso principal de esta carga masiva es la HOMOLOGACIÓN de un
+    plan de cuentas ya cargado (editar la clasificación de muchas cuentas a
+    la vez), no solo dar de alta cuentas nuevas. Ver Instructivo Técnico,
+    sección 8."""
+    existente = db.fetch_one_dict(conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (datos["codigo_cuenta"],))
+    if existente:
+        id_cuenta_padre = _resolver_id_cuenta_padre(conn, datos.get("codigo_cuenta_padre"))
+        conn.execute(
+            """UPDATE cat_plan_cuentas
+               SET nombre_cuenta = ?, id_cuenta_padre = ?, tipo_cuenta = ?, naturaleza = ?,
+                   es_imputable = ?, estado_activo = ?, subclasificacion_resultado = ?, es_costo_variable = ?
+               WHERE id_cuenta = ?""",
+            (
+                datos["nombre_cuenta"], id_cuenta_padre, datos["tipo_cuenta"],
+                _naturaleza_por_tipo(datos["tipo_cuenta"]),
+                1 if datos.get("es_imputable", True) else 0,
+                1 if datos.get("estado_activo", True) else 0,
+                datos.get("subclasificacion_resultado"),
+                1 if datos.get("es_costo_variable") else 0,
+                existente["id_cuenta"],
+            ),
+        )
+    else:
+        _registrar_cuenta_plan(conn, datos)
+
+
+@app.route("/api/plan-cuentas/carga-masiva", methods=["POST"])
+def carga_masiva_plan_cuentas():
+    if db.DB_ENGINE != "mssql":
+        return error("El Plan de Cuentas solo existe en modo SQL Server (mssql)")
+    archivo = request.files.get("archivo")
+    if not archivo:
+        return error("Debes adjuntar un archivo .xlsx")
+
+    def fila_a_datos(valores):
+        return {
+            "codigo_cuenta": carga_masiva.valor_texto(valores, "Código"),
+            "nombre_cuenta": carga_masiva.valor_texto(valores, "Nombre"),
+            "codigo_cuenta_padre": carga_masiva.valor_texto(valores, "Código cuenta padre"),
+            "tipo_cuenta": (carga_masiva.valor_texto(valores, "Tipo de cuenta") or "").upper() or None,
+            "es_imputable": _valor_bool_con_default(valores, "Imputable", True),
+            "estado_activo": _valor_bool_con_default(valores, "Activa", True),
+            "subclasificacion_resultado": (carga_masiva.valor_texto(valores, "Subclasificación resultado") or "").upper() or None,
+            "es_costo_variable": _valor_bool_con_default(valores, "Costo variable", False),
+        }
+
+    conn = db.get_conn()
+    try:
+        reporte = carga_masiva.procesar_carga(
+            archivo, _COLUMNAS_PLANTILLA_PLAN_CUENTAS, ["codigo_cuenta", "nombre_cuenta", "tipo_cuenta"],
+            fila_a_datos, _registrar_fila_plan_cuentas, conn, validar_fn=_validar_fila_plan_cuentas,
+        )
+    finally:
+        conn.close()
+    return jsonify(reporte)
+
+
 def _obtener_caja(limite=None):
     """Factorizado para que lo use tanto el endpoint JSON (listar_caja,
     con el límite de 200 que ya tenía la UI) como el de exportación (sin
