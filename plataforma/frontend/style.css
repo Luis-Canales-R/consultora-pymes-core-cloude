@@ -238,6 +238,18 @@ h2 { margin-top: 0; }
 }
 .tabla-scroll .data-table tbody tr:last-child td { border-bottom: none; }
 
+/* Plan de Cuentas tiene más columnas que el resto de los catálogos (9 vs.
+   4-7): sin un ancho mínimo, el navegador aprieta cada columna hasta
+   partir "Nombre" palabra por palabra. Se le da un ancho mínimo (scroll
+   horizontal en .tabla-scroll, que ya tiene overflow-x:auto) y se evita
+   el wrap en columnas cortas; solo Nombre envuelve, con un ancho acotado. */
+#tabla-plan-cuentas { min-width: 920px; }
+#tabla-plan-cuentas th, #tabla-plan-cuentas td { white-space: nowrap; }
+#tabla-plan-cuentas th:nth-child(3), #tabla-plan-cuentas td:nth-child(3) {
+  white-space: normal;
+  max-width: 260px;
+}
+
 .tabla-toolbar {
   display: flex;
   align-items: center;
