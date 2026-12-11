@@ -106,11 +106,22 @@ def generar_plantilla(nombre_hoja, columnas, fila_ejemplo=None, instructivo=None
 def valor_texto(valores, encabezado):
     """Lee un valor de texto desde la fila parseada; None/"" quedan como
     None (no como la cadena vacía), para que las validaciones de 'requerido'
-    sean consistentes con las del alta individual (ver require_fields)."""
+    sean consistentes con las del alta individual (ver require_fields).
+
+    "N/D" también se trata como vacío: es el placeholder que
+    excel_export.agregar_hoja_tabla escribe para CUALQUIER valor None al
+    exportar (ver Hallazgo #45) -- sin esto, el mismo archivo que el
+    usuario acaba de exportar no se puede volver a subir tal cual, porque
+    un campo opcional vacío (ej. "Código cuenta padre" de una cuenta raíz,
+    o "Subclasificación resultado" de una cuenta que no aplica) llega
+    como el texto literal "N/D" en vez de vacío, y falla cualquier
+    validación de enum o de búsqueda por código que haga ese campo."""
     v = valores.get(encabezado)
     if v is None:
         return None
     s = str(v).strip()
+    if s.upper() == "N/D":
+        return None
     return s or None
 
 
