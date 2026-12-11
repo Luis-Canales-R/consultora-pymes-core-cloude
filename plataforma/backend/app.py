@@ -2041,6 +2041,19 @@ _CUENTAS_RESERVADAS_POR_ID = {
 }
 _CODIGO_CUENTA_RESERVADA_CIF = "5.2.02.001"  # "CIF Absorbido", buscada por código exacto en sp_prorratear_cif_periodo
 
+# Cuentas "Default ETL" del Flujo de Caja Proyectado (ver _cargar_cuenta_default
+# más abajo en este archivo): cuando un ítem de Productos/Servicios no tiene su
+# propia Cuenta de Ingreso / Cuenta de Costo-Gasto asignada, estas 2 cuentas son
+# el fallback -- buscadas por codigo_cuenta exacto, igual que CIF. Si se
+# desactivan o se eliminan, cualquier ítem sin cuenta propia queda sin cuenta
+# resoluble (None), rompiendo silenciosamente el Flujo de Caja/Estado de
+# Resultados para esas líneas. Detectado el 2026-12-10 al elegir justo esta
+# cuenta como "de bajo riesgo" para una prueba de carga masiva -- ver Hallazgo #46.
+_CODIGOS_CUENTA_RESERVADOS_DEFAULT_ETL = {
+    "4.1.01.003": "Otros Ingresos Operacionales (Default ETL) -- fallback de Cuenta de Ingreso en _cargar_cuenta_default",
+    "6.2.01.005": "Gastos Operacionales Generales (Default ETL) -- fallback de Cuenta de Costo/Gasto en _cargar_cuenta_default",
+}
+
 
 def _motivo_cuenta_reservada(conn, id_cuenta):
     """None si la cuenta no es reservada; si lo es, un texto explicando
@@ -2055,6 +2068,10 @@ def _motivo_cuenta_reservada(conn, id_cuenta):
             "CIF Absorbido (contra-cuenta de la absorción de Costos Indirectos de "
             "Fabricación) -- referenciada por codigo_cuenta exacto en sp_prorratear_cif_periodo"
         )
+    for codigo, motivo in _CODIGOS_CUENTA_RESERVADOS_DEFAULT_ETL.items():
+        fila = db.fetch_one_dict(conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ?", (codigo,))
+        if fila and fila["id_cuenta"] == id_cuenta:
+            return motivo
     return None
 
 
