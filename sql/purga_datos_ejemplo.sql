@@ -5,10 +5,12 @@
 --
 -- QUÉ BORRA: todos los datos TRANSACCIONALES y de CATÁLOGO CLIENTE-ESPECÍFICOS
 -- (Terceros, Productos/Servicios, Centros de Costo, Ventas, Compras, Caja,
--- Asientos contables, Cuentas por Cobrar/Pagar, Compromisos Recurrentes,
--- Créditos, Flujo de Caja (ventas proyectadas manuales), kardex de inventario,
--- tablas de homologación map_clientes/map_productos/map_insumos, y las tablas
--- de staging/log de errores ETL si tienen filas).
+-- Asientos contables, Transacciones comerciales (incluida la fila de
+-- demostración sembrada por el propio despliegue), Cuentas por Cobrar/Pagar,
+-- Compromisos Recurrentes, Créditos, Flujo de Caja (ventas proyectadas
+-- manuales), kardex de inventario, tablas de homologación
+-- map_clientes/map_productos/map_insumos, y las tablas de staging/log de
+-- errores ETL si tienen filas).
 --
 -- QUÉ NO TOCA (esquema y configuración base, reutilizable para cualquier
 -- cliente): cat_plan_cuentas (el plan de cuentas base de Chile y sus columnas
@@ -20,6 +22,12 @@
 -- este último es la estructura de recursos de costeo estándar, reutilizable).
 -- Tampoco toca el esquema (tablas, vistas, SPs) en sí.
 --
+-- PENDIENTE DE DECIDIR (2026-12-12): cat_insumos_recursos (catálogo de
+-- insumos/materias primas del modo FABRICADO) no está cubierto por este
+-- script todavía -- a diferencia de cat_recursos_costeo_estandar, nunca se
+-- documentó explícitamente como "reutilizable". Revisar su contenido antes
+-- de la puesta en marcha real y agregar su DELETE aquí si corresponde.
+--
 -- METODOLOGÍA (igual que toda corrección retroactiva de este proyecto):
 --   Sección 0 → solo lectura, correr primero y revisar los conteos.
 --   Sección 1 → los DELETE reales, envueltos en una transacción.
@@ -30,6 +38,36 @@
 -- IMPORTANTE: este script es IRREVERSIBLE sobre los datos de prueba. Antes de
 -- correrlo, confirmar que la instancia es efectivamente la de desarrollo/demo
 -- y que existe un respaldo reciente (ver Instructivo Técnico, sección 5).
+--
+-- CORRECCIÓN (2026-12-12, revisión previa a la puesta en marcha real):
+-- se encontraron y corrigieron 2 bugs reales en esta versión del script,
+-- confirmados contra la estructura real de las tablas (ver Hallazgo #49 del
+-- plan del proyecto para el detalle completo):
+--   1) SET XACT_ABORT ON agregado: sin esto, si cualquier DELETE fallaba a
+--      mitad de la Sección 1, la transacción quedaba ABIERTA sin confirmar
+--      ni revertir (con parte de los DELETE ya aplicados), en vez de
+--      revertirse sola. Ahora cualquier error aborta y revierte
+--      automáticamente la transacción completa.
+--   2) tbl_movimientos_caja tiene, desde el Hallazgo #36, una columna
+--      id_asiento con una FK (fk_caja_asiento, sin cascada) hacia
+--      tbl_asientos_cabecera. La versión anterior de este script borraba
+--      tbl_asientos_cabecera ANTES que tbl_movimientos_caja -- con datos
+--      reales (donde casi todo movimiento tiene su id_asiento enlazado),
+--      eso provocaba un error de violación de llave foránea y abortaba la
+--      purga. Se reordenó: tbl_movimientos_caja se borra ahora ANTES que
+--      tbl_asientos_detalle/tbl_asientos_cabecera.
+--   3) tbl_transacciones_cabecera no estaba en ninguna parte del script
+--      (ni en los conteos de la Sección 0 ni en los DELETE de la Sección 1).
+--      El propio script de despliegue (crear_modulo_contabilidad_
+--      transacciones.sql) siembra ahí una fila de demostración
+--      (id_transaccion = 1, folio 'F-1001') que referencia tbl_terceros
+--      con id_tercero = 1 ("Cliente Demo S.A.", sembrado por
+--      crear_modulo_terceros.sql) mediante una FK sin cascada. Al no
+--      borrarse, el DELETE FROM tbl_terceros fallaba siempre que ese
+--      cliente demo seguía existiendo (el caso normal en cualquier
+--      instalación real). Se agregó su DELETE, en el orden correcto
+--      (después de tbl_asientos_cabecera, que la referencia como hijo;
+--      antes de tbl_terceros, que ella referencia como padre).
 -- =============================================================================
 
 
@@ -44,13 +82,14 @@ UNION ALL SELECT 'tbl_creditos_prestamos',        COUNT(*) FROM tbl_creditos_pre
 UNION ALL SELECT 'tbl_compromisos_generados',     COUNT(*) FROM tbl_compromisos_generados
 UNION ALL SELECT 'tbl_compromisos_recurrentes',   COUNT(*) FROM tbl_compromisos_recurrentes
 UNION ALL SELECT 'tbl_movimientos_inventario',    COUNT(*) FROM tbl_movimientos_inventario
+UNION ALL SELECT 'tbl_movimientos_caja',          COUNT(*) FROM tbl_movimientos_caja
 UNION ALL SELECT 'tbl_asientos_detalle',          COUNT(*) FROM tbl_asientos_detalle
 UNION ALL SELECT 'tbl_asientos_cabecera',         COUNT(*) FROM tbl_asientos_cabecera
+UNION ALL SELECT 'tbl_transacciones_cabecera',    COUNT(*) FROM tbl_transacciones_cabecera
 UNION ALL SELECT 'tbl_ventas_detalle',            COUNT(*) FROM tbl_ventas_detalle
 UNION ALL SELECT 'tbl_ventas_devengadas',         COUNT(*) FROM tbl_ventas_devengadas
 UNION ALL SELECT 'tbl_compras_detalle',           COUNT(*) FROM tbl_compras_detalle
 UNION ALL SELECT 'tbl_ordenes_compra',            COUNT(*) FROM tbl_ordenes_compra
-UNION ALL SELECT 'tbl_movimientos_caja',          COUNT(*) FROM tbl_movimientos_caja
 UNION ALL SELECT 'tbl_ventas_proyectadas_manual', COUNT(*) FROM tbl_ventas_proyectadas_manual
 UNION ALL SELECT 'map_clientes',                  COUNT(*) FROM map_clientes
 UNION ALL SELECT 'map_productos',                 COUNT(*) FROM map_productos
@@ -72,11 +111,18 @@ ORDER BY tabla;
 -- base (no deberían cambiar antes/después de la purga):
 SELECT 'cat_plan_cuentas (NO SE TOCA)' AS tabla, COUNT(*) AS filas FROM cat_plan_cuentas;
 
+-- Pendiente de decidir (ver nota arriba): revisar si estos insumos son datos
+-- de prueba o un catálogo reutilizable antes de correr la Sección 1.
+SELECT 'cat_insumos_recursos (REVISAR -- aún no incluido en la purga)' AS tabla, COUNT(*) AS filas FROM cat_insumos_recursos;
+
 
 -- =============================================================================
 -- SECCIÓN 1 — Borrado real, en orden de dependencias (hijos primero).
 -- Revisar los conteos de la Sección 0 antes de descomentar y ejecutar.
 -- =============================================================================
+
+SET XACT_ABORT ON; -- Si cualquier DELETE falla, se revierte TODA la transacción
+                    -- automáticamente, en vez de quedar abierta a medio aplicar.
 
 BEGIN TRANSACTION;
 
@@ -91,16 +137,24 @@ BEGIN TRANSACTION;
     -- Inventario / Kardex
     DELETE FROM tbl_movimientos_inventario;
 
-    -- Motor contable (detalle antes que cabecera)
-    DELETE FROM tbl_asientos_detalle;
-    DELETE FROM tbl_asientos_cabecera;
+    -- Caja: debe borrarse ANTES que los Asientos, porque tbl_movimientos_caja
+    -- tiene una FK (fk_caja_asiento, sin cascada) hacia tbl_asientos_cabecera
+    -- (Hallazgo #36). Si se borra en el otro orden, el DELETE de
+    -- tbl_asientos_cabecera falla por violación de llave foránea.
+    DELETE FROM tbl_movimientos_caja;
 
     -- Transaccional granular
     DELETE FROM tbl_ventas_detalle;
     DELETE FROM tbl_ventas_devengadas;
     DELETE FROM tbl_compras_detalle;
     DELETE FROM tbl_ordenes_compra;
-    DELETE FROM tbl_movimientos_caja;
+
+    -- Motor contable (detalle antes que cabecera; tbl_transacciones_cabecera
+    -- al final de este bloque porque tbl_asientos_cabecera la referencia
+    -- como hijo, no al revés)
+    DELETE FROM tbl_asientos_detalle;
+    DELETE FROM tbl_asientos_cabecera;
+    DELETE FROM tbl_transacciones_cabecera;
 
     -- Homologación (Fase 2) y staging/log (Fase 3) — vacías o con residuos de
     -- pruebas antiguas en la mayoría de las instalaciones
@@ -126,6 +180,7 @@ BEGIN TRANSACTION;
     -- salvo lo que esta sección no tocó.
     IF EXISTS (
         SELECT 1 FROM tbl_asientos_detalle
+        UNION ALL SELECT 1 FROM tbl_transacciones_cabecera
         UNION ALL SELECT 1 FROM tbl_ventas_devengadas
         UNION ALL SELECT 1 FROM tbl_ordenes_compra
         UNION ALL SELECT 1 FROM tbl_movimientos_caja
@@ -157,6 +212,7 @@ DBCC CHECKIDENT ('tbl_ventas_devengadas', RESEED, 0);
 DBCC CHECKIDENT ('tbl_ordenes_compra', RESEED, 0);
 DBCC CHECKIDENT ('tbl_movimientos_caja', RESEED, 0);
 DBCC CHECKIDENT ('tbl_asientos_cabecera', RESEED, 0);
+DBCC CHECKIDENT ('tbl_transacciones_cabecera', RESEED, 0);
 DBCC CHECKIDENT ('tbl_aplicaciones_pago', RESEED, 0);
 DBCC CHECKIDENT ('tbl_compromisos_recurrentes', RESEED, 0);
 DBCC CHECKIDENT ('tbl_creditos_prestamos', RESEED, 0);
@@ -173,6 +229,7 @@ UNION ALL SELECT 'tbl_ventas_devengadas',   COUNT(*) FROM tbl_ventas_devengadas
 UNION ALL SELECT 'tbl_ordenes_compra',      COUNT(*) FROM tbl_ordenes_compra
 UNION ALL SELECT 'tbl_movimientos_caja',    COUNT(*) FROM tbl_movimientos_caja
 UNION ALL SELECT 'tbl_asientos_cabecera',   COUNT(*) FROM tbl_asientos_cabecera
+UNION ALL SELECT 'tbl_transacciones_cabecera', COUNT(*) FROM tbl_transacciones_cabecera
 UNION ALL SELECT 'tbl_creditos_prestamos',  COUNT(*) FROM tbl_creditos_prestamos
 UNION ALL SELECT 'tbl_compromisos_recurrentes', COUNT(*) FROM tbl_compromisos_recurrentes;
 -- Todas deben mostrar 0.
