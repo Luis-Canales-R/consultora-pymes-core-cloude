@@ -607,6 +607,8 @@ _COLUMNAS_PLANTILLA_PRODUCTOS = [
     ("Precio Venta Base", "precio_venta_base", excel_export.FORMATO_MONEDA),
     ("IVA", "aplica_iva", None),
     ("Modo Obtención", "modo_obtencion", None),
+    ("Código Cuenta Ingreso", "codigo_cuenta_ingreso", None),
+    ("Código Cuenta Costo/Gasto", "codigo_cuenta_costo_gasto", None),
 ]
 _EJEMPLO_PRODUCTOS = {
     "sku_codigo": "(dejar vacío para autogenerar)",
@@ -614,6 +616,8 @@ _EJEMPLO_PRODUCTOS = {
     "precio_venta_base": 15000,
     "aplica_iva": "Afecto",
     "modo_obtencion": "COMPRADO_REVENTA (o FABRICADO / SERVICIO / vacío)",
+    "codigo_cuenta_ingreso": "(opcional, código del Plan de Cuentas; vacío = cuenta por defecto)",
+    "codigo_cuenta_costo_gasto": "(opcional, código del Plan de Cuentas; vacío = cuenta por defecto)",
 }
 
 
@@ -642,6 +646,14 @@ _INSTRUCTIVO_PRODUCTOS = {
             "vacío) queda Afecto.",
             "Modo Obtención: opcional. Solo se acepta COMPRADO_REVENTA, FABRICADO, SERVICIO, o "
             "vacío (sin clasificar) -- cualquier otro texto rechaza la fila.",
+            "Código Cuenta Ingreso: opcional. Si se informa, debe ser un código de cuenta "
+            "imputable ya existente en el Plan de Cuentas -- es la cuenta que se usa al vender "
+            "este ítem. Si se deja vacío, el sistema usa la cuenta de ingreso por defecto del "
+            "Flujo de Caja Proyectado.",
+            "Código Cuenta Costo/Gasto: opcional. Si se informa, debe ser un código de cuenta "
+            "imputable ya existente en el Plan de Cuentas -- es la cuenta que se usa al comprar "
+            "este ítem. Si se deja vacío, el sistema usa la cuenta de costo/gasto por defecto "
+            "del Flujo de Caja Proyectado.",
         ]),
     ],
 }
@@ -683,6 +695,26 @@ def _validar_fila_producto(conn, datos, vistos):
         nombres_vistos.add(nombre)
         if db.fetch_one_dict(conn, "SELECT 1 FROM map_productos WHERE descripcion_libre_excel = ?", (nombre,)):
             return f"Ya existe un producto/servicio cargado con el Nombre '{nombre}'"
+
+        codigo_ingreso = datos.get("codigo_cuenta_ingreso")
+        if codigo_ingreso:
+            cuenta_ingreso = db.fetch_one_dict(
+                conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+                (codigo_ingreso,),
+            )
+            if not cuenta_ingreso:
+                return f"La Cuenta de Ingreso '{codigo_ingreso}' no existe o no es imputable"
+            datos["id_cuenta_ingreso"] = cuenta_ingreso["id_cuenta"]
+
+        codigo_costo_gasto = datos.get("codigo_cuenta_costo_gasto")
+        if codigo_costo_gasto:
+            cuenta_costo_gasto = db.fetch_one_dict(
+                conn, "SELECT id_cuenta FROM cat_plan_cuentas WHERE codigo_cuenta = ? AND es_imputable = 1",
+                (codigo_costo_gasto,),
+            )
+            if not cuenta_costo_gasto:
+                return f"La Cuenta de Costo/Gasto '{codigo_costo_gasto}' no existe o no es imputable"
+            datos["id_cuenta_costo_gasto"] = cuenta_costo_gasto["id_cuenta"]
     return None
 
 
@@ -704,6 +736,8 @@ def carga_masiva_productos():
             # cosa (vacío, "Afecto") queda afecto, igual que el formulario.
             "aplica_iva": False if (iva_txt and iva_txt.strip().lower() == "exento") else True,
             "modo_obtencion": modo,
+            "codigo_cuenta_ingreso": carga_masiva.valor_texto(valores, "Código Cuenta Ingreso"),
+            "codigo_cuenta_costo_gasto": carga_masiva.valor_texto(valores, "Código Cuenta Costo/Gasto"),
         }
         if modo and modo not in _MODOS_OBTENCION_VALIDOS:
             datos["_error_modo"] = (
