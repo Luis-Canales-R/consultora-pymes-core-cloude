@@ -9,8 +9,8 @@
 -- demostración sembrada por el propio despliegue), Cuentas por Cobrar/Pagar,
 -- Compromisos Recurrentes, Créditos, Flujo de Caja (ventas proyectadas
 -- manuales), kardex de inventario, tablas de homologación
--- map_clientes/map_productos/map_insumos, y las tablas de staging/log de
--- errores ETL si tienen filas).
+-- map_clientes/map_productos/map_insumos, cat_insumos_recursos, y las tablas
+-- de staging/log de errores ETL si tienen filas).
 --
 -- QUÉ NO TOCA (esquema y configuración base, reutilizable para cualquier
 -- cliente): cat_plan_cuentas (el plan de cuentas base de Chile y sus columnas
@@ -22,11 +22,13 @@
 -- este último es la estructura de recursos de costeo estándar, reutilizable).
 -- Tampoco toca el esquema (tablas, vistas, SPs) en sí.
 --
--- PENDIENTE DE DECIDIR (2026-12-12): cat_insumos_recursos (catálogo de
--- insumos/materias primas del modo FABRICADO) no está cubierto por este
--- script todavía -- a diferencia de cat_recursos_costeo_estandar, nunca se
--- documentó explícitamente como "reutilizable". Revisar su contenido antes
--- de la puesta en marcha real y agregar su DELETE aquí si corresponde.
+-- DECISIÓN (2026-12-12): cat_insumos_recursos (catálogo de insumos/materias
+-- primas del modo FABRICADO) SÍ se purga -- a diferencia de
+-- cat_recursos_costeo_estandar, nunca se documentó como "reutilizable" y su
+-- contenido es específico de cada cliente (insumos propios de su proceso
+-- productivo). Se confirmó vacía al momento de este cambio (0 filas); se
+-- agrega igual su DELETE para que la purga quede completa a futuro, si
+-- llegan a cargarse insumos de prueba antes de la puesta en marcha real.
 --
 -- METODOLOGÍA (igual que toda corrección retroactiva de este proyecto):
 --   Sección 0 → solo lectura, correr primero y revisar los conteos.
@@ -105,15 +107,12 @@ UNION ALL SELECT 'rel_terceros_roles',            COUNT(*) FROM rel_terceros_rol
 UNION ALL SELECT 'tbl_terceros',                  COUNT(*) FROM tbl_terceros
 UNION ALL SELECT 'tbl_empleados_usuarios',        COUNT(*) FROM tbl_empleados_usuarios
 UNION ALL SELECT 'tbl_centros_costo',             COUNT(*) FROM tbl_centros_costo
+UNION ALL SELECT 'cat_insumos_recursos',          COUNT(*) FROM cat_insumos_recursos
 ORDER BY tabla;
 
 -- Catálogos que el script NO debe tocar — confirmar que siguen con sus filas
 -- base (no deberían cambiar antes/después de la purga):
 SELECT 'cat_plan_cuentas (NO SE TOCA)' AS tabla, COUNT(*) AS filas FROM cat_plan_cuentas;
-
--- Pendiente de decidir (ver nota arriba): revisar si estos insumos son datos
--- de prueba o un catálogo reutilizable antes de correr la Sección 1.
-SELECT 'cat_insumos_recursos (REVISAR -- aún no incluido en la purga)' AS tabla, COUNT(*) AS filas FROM cat_insumos_recursos;
 
 
 -- =============================================================================
@@ -169,6 +168,15 @@ BEGIN TRANSACTION;
     DELETE FROM tbl_item_extension_producto;
     DELETE FROM tbl_item_extension_servicio;
     DELETE FROM tbl_productos_servicios;
+
+    -- cat_insumos_recursos (insumos/materias primas del modo FABRICADO):
+    -- catálogo cliente-específico, no reutilizable (a diferencia de
+    -- cat_recursos_costeo_estandar). Debe ir después de tbl_productos_servicios
+    -- (que ya se llevó en cascada a tbl_item_composicion_insumos) y de
+    -- tbl_compras_detalle/map_insumos (ya borrados arriba), que también lo
+    -- referencian.
+    DELETE FROM cat_insumos_recursos;
+
     DELETE FROM tbl_terceros_extension_cliente;
     DELETE FROM tbl_terceros_extension_proveedor;
     DELETE FROM rel_terceros_roles;
@@ -186,6 +194,7 @@ BEGIN TRANSACTION;
         UNION ALL SELECT 1 FROM tbl_movimientos_caja
         UNION ALL SELECT 1 FROM tbl_terceros
         UNION ALL SELECT 1 FROM tbl_productos_servicios
+        UNION ALL SELECT 1 FROM cat_insumos_recursos
     )
     BEGIN
         ROLLBACK TRANSACTION;
@@ -224,6 +233,7 @@ DBCC CHECKIDENT ('tbl_creditos_prestamos', RESEED, 0);
 
 SELECT 'tbl_terceros'            AS tabla, COUNT(*) AS filas_restantes FROM tbl_terceros
 UNION ALL SELECT 'tbl_productos_servicios', COUNT(*) FROM tbl_productos_servicios
+UNION ALL SELECT 'cat_insumos_recursos',    COUNT(*) FROM cat_insumos_recursos
 UNION ALL SELECT 'tbl_centros_costo',       COUNT(*) FROM tbl_centros_costo
 UNION ALL SELECT 'tbl_ventas_devengadas',   COUNT(*) FROM tbl_ventas_devengadas
 UNION ALL SELECT 'tbl_ordenes_compra',      COUNT(*) FROM tbl_ordenes_compra
